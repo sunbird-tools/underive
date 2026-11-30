@@ -103,7 +103,10 @@ fn leaf_types_and_sizes() {
 #[test]
 fn android_message_named_from_desktop() {
    let android = std::env::var_os("UNDERIVE_ANDROID").map_or_else(
-      || PathBuf::from(r"C:\Users\manti\Desktop\secresearch\discord\discordapk\356207\liblibdiscord_wasm_host.so"),
+      || {
+         PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default())
+            .join(r"Desktop\secresearch\discord\discordapk\356207\liblibdiscord_wasm_host.so")
+      },
       PathBuf::from,
    );
    if !android.exists() || !windows().exists() {
