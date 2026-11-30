@@ -118,7 +118,8 @@ fn stack_arg(isa: Isa, index: usize, tail: bool) -> Option<isize> {
 /// `slot(at)` reads the stack slot at entry `sp + at` as last stored.
 pub fn walk(ix: &Index<'_>, func: &Func<'_>, mut visit: impl FnMut(&Call, &dyn Fn(isize) -> Val)) {
    let isa = ix.isa;
-   let steps = func.steps();
+   // arm64 outlines repeated sequences, argument setup among them, into stubs.
+   let steps = if isa == Isa::Aarch64 { func.flat_steps() } else { func.steps() };
    let sp = usize::from(isa.sp());
    let mut regs: Regs = [Val::Unknown; 32];
    for index in 0..8 {

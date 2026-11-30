@@ -58,6 +58,9 @@ fn main() -> misstep::Result<()> {
       Machine::Aarch64 => Isa::Aarch64,
       Machine::Arm => Isa::Thumb2,
    };
+   if !matches!(isa, Isa::X86_64 { .. }) {
+      eprintln!("warning: only x86-64 is checked; arm64 offsets mostly hold, type guesses do not");
+   }
    let ix = Index::new(image, isa);
    ix.warm();
    eprintln!(
