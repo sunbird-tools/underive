@@ -5,4 +5,4 @@ $base = ($env:PATH -split ';' | Where-Object { $_ -notlike '*\MinGW\bin*' }) -jo
 $env:PATH = "E:\phoenix-build\wintools;C:\Program Files\Git\mingw64\bin;$gccLibs;$base"
 $env:AR_x86_64_pc_windows_gnu = 'C:\Program Files\LLVM\bin\llvm-ar.exe'
 $env:CARGO_TARGET_DIR = 'E:\phoenix-build\structscan-target'
-cargo +stable-x86_64-pc-windows-gnu build --release @args
+cargo +stable-x86_64-pc-windows-gnu $(if ($args.Count -gt 0 -and $args[0] -in "clippy","test") { $args } else { @("build", "--release") + $args })

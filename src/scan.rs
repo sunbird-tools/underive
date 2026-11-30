@@ -73,9 +73,7 @@ pub enum Event {
       ty:      String,
       index:   u64,
       variant: String,
-      /// The newtype payload, or the field count of a struct or tuple variant.
       payload: Payload,
-      callee:  Option<usize>,
    },
    Debug {
       name:   String,
@@ -94,8 +92,9 @@ pub enum Event {
 #[derive(Clone, Copy, Debug)]
 pub enum Payload {
    Unit,
-   Newtype(Option<Ptr>),
-   Fields(u64),
+   Newtype(Ptr),
+   /// A struct or tuple variant; its fields follow.
+   Fields,
 }
 
 pub struct Facts {
@@ -144,15 +143,13 @@ pub fn facts(ix: &Index<'_>, func: &Func<'_>) -> Option<Facts> {
          recv.push(call.args[0]);
       }
    });
-   events.iter().any(|event| !matches!(event, Event::Str { .. } | Event::SerValue { .. })).then(
-      || {
+   events.iter().any(|event| !matches!(event, Event::Str { .. } | Event::SerValue { .. })).then_some({
          Facts {
             func: func.start,
             events,
             recv,
          }
-      },
-   )
+      })
 }
 
 fn event(ix: &Index<'_>, call: &Call, slot: &dyn Fn(isize) -> Val) -> Option<Event> {
@@ -181,15 +178,14 @@ fn event(ix: &Index<'_>, call: &Call, slot: &dyn Fn(isize) -> Val) -> Option<Eve
       && is_type(&name)
    {
       let payload = match args[6] {
-         Val::Imm(count) if count < 0x1000 => Payload::Fields(count),
-         val => ptr(val).map_or(Payload::Unit, |ptr| Payload::Newtype(Some(ptr))),
+         Val::Imm(count) if count < 0x1000 => Payload::Fields,
+         val => ptr(val).map_or(Payload::Unit, Payload::Newtype),
       };
       return Some(Event::SerVariant {
          ty: name,
          index,
          variant,
          payload,
-         callee: call.target,
       });
    }
    let field = ptr(args[3]);
@@ -299,7 +295,7 @@ fn debug(
    }
    // `debug_struct_field{N}_finish`: (name, len, value, vtable) per field.
    let mut fields = Vec::new();
-   for quad in args[3..].chunks_exact(4) {
+   for quad in args[3..].as_chunks::<4>().0 {
       let (Some(field), Some(table)) = (text(ix, quad[0], quad[1]), vtable(ix, quad[3])) else {
          break;
       };
@@ -313,7 +309,7 @@ fn debug(
       return done(false, fields);
    }
    // `debug_tuple_field{N}_finish`: (value, vtable) per field.
-   for pair in args[3..].chunks_exact(2) {
+   for pair in args[3..].as_chunks::<2>().0 {
       let Some(table) = vtable(ix, pair[1]) else {
          break;
       };

@@ -3,7 +3,7 @@
 //! them.
 //!
 //! - `bool` loads `"true"` and `"false"`.
-//! - Integers test the `{:x?}` flags and branch to LowerHex, UpperHex or
+//! - Integers test the `{:x?}` flags and branch to `LowerHex`, `UpperHex` or
 //!   Display: a flags load, two branches, a jump.
 //! - Floats branch on the flags into SSE compares.
 //! - `str` writes `'"'` first and compares against `'"'` and `'\\'`.

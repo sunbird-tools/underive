@@ -76,14 +76,13 @@ type Regs = [Val; 32];
 /// A call or tail jump with what its arguments held.
 #[derive(Clone, Copy, Debug)]
 pub struct Call {
-   pub at:     usize,
    /// `None` for a call through a register.
    pub target: Option<usize>,
    pub args:   [Val; MAX_ARGS],
 }
 
 /// Whether `step` calls out, through `Op::Call` or a register.
-fn calls(step: &Step) -> bool {
+const fn calls(step: &Step) -> bool {
    matches!(step.op, Op::Call(_))
       || matches!(step.native, Native::X86(iced_x86::Mnemonic::Call))
       || matches!(
@@ -178,7 +177,6 @@ pub fn walk(ix: &Index<'_>, func: &Func<'_>, mut visit: impl FnMut(&Call, &dyn F
             };
          }
          let call = Call {
-            at: step.at,
             target,
             args,
          };

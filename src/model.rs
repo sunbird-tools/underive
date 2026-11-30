@@ -138,7 +138,7 @@ const MAX_OFFSET: isize = 1 << 20;
 
 fn offset(ptr: Option<Ptr>, this: Option<Base>) -> Option<usize> {
    let ptr = ptr?;
-   (Some(ptr.base) == this && (0..MAX_OFFSET).contains(&ptr.off)).then(|| ptr.off as usize)
+   (Some(ptr.base) == this && (0..MAX_OFFSET).contains(&ptr.off)).then_some(ptr.off as usize)
 }
 
 /// The base most of `ptrs` point into, `self`.
@@ -623,7 +623,7 @@ impl Names<'_> {
          max_size: None,
          // `fmt` describes `&T` here.
          ty:       self.ty(f.fmt, size, depth, f.by_ref).map(|ty| {
-            if f.by_ref { ty.strip_prefix('&').map_or(ty.clone(), str::to_owned) } else { ty }
+            if f.by_ref { ty.strip_prefix('&').map_or_else(|| ty.clone(), str::to_owned) } else { ty }
          }),
          type_fn:  Some(format!("fmt:{:#x}", f.fmt - self.base)),
          sources:  BTreeSet::from([Source::Debug]),
@@ -679,7 +679,7 @@ fn read_serde(
    enum Open {
       None,
       Struct(usize),
-      Variant(String, u64),
+      Variant,
    }
    // Fields before any name call: a copy whose `serialize_struct` was
    // inlined away, named later if its shape matches a named one.
@@ -696,7 +696,7 @@ fn read_serde(
          let entry = (name.clone(), Some(*ptr), *callee);
          match &open {
             Open::Struct(at) => groups[*at].1.push(entry),
-            Open::Variant(..) => {
+            Open::Variant => {
                if let Some(last) = variant_fields.last_mut() {
                   last.1.push(entry);
                }
@@ -724,14 +724,14 @@ fn read_serde(
             ..
          } => {
             let newtype = match payload {
-               Payload::Newtype(ptr) => *ptr,
+               Payload::Newtype(ptr) => Some(*ptr),
                _ => None,
             };
             variants.push((ty.clone(), *index, variant.clone(), newtype));
             open = match payload {
-               Payload::Fields(_) => {
+               Payload::Fields => {
                   variant_fields.push(((ty.clone(), *index), Vec::new()));
-                  Open::Variant(ty.clone(), *index)
+                  Open::Variant
                },
                _ => Open::None,
             };
@@ -741,7 +741,7 @@ fn read_serde(
             let entry = (key.clone(), *ptr, *callee);
             match &open {
                Open::Struct(at) => groups[*at].1.push(entry),
-               Open::Variant(..) => {
+               Open::Variant => {
                   if let Some(last) = variant_fields.last_mut() {
                      last.1.push(entry);
                   }
@@ -753,7 +753,7 @@ fn read_serde(
          Event::SerValue { ptr, callee } if last_unpaired => {
             let last = match &open {
                Open::Struct(at) => groups[*at].1.last_mut(),
-               Open::Variant(..) => variant_fields.last_mut().and_then(|v| v.1.last_mut()),
+               Open::Variant => variant_fields.last_mut().and_then(|v| v.1.last_mut()),
                Open::None => None,
             };
             if let Some(last) = last {
@@ -806,7 +806,7 @@ fn read_serde(
       let mut fields = variant_fields
          .iter()
          .find(|(key, _)| key.0 == ty && key.1 == index)
-         .map(|(_, fields)| {
+         .map_or_default(|(_, fields)| {
             fields
                .iter()
                .map(|(key, ptr, callee)| {
@@ -817,8 +817,7 @@ fn read_serde(
                   }
                })
                .collect::<Vec<_>>()
-         })
-         .unwrap_or_default();
+         });
       if let Some(ptr) = newtype {
          fields.push(SerField {
             key:    "0".to_owned(),

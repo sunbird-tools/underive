@@ -1,4 +1,17 @@
 //! `structscan <binary> [--json out.json] [--type Name]`
+//!
+//! Recovers Rust struct and enum shapes from a stripped binary by reading the
+//! code serde's and `#[derive(Debug)]`'s derives generate.
+
+#![allow(
+   clippy::cast_possible_truncation,
+   clippy::cast_possible_wrap,
+   clippy::cast_sign_loss,
+   reason = "offsets and counts read from the binary are range-checked before each cast"
+)]
+#![allow(clippy::too_many_lines, reason = "each pass over a function's events is one loop")]
+#![allow(clippy::option_if_let_else, reason = "the if-let forms read better here")]
+#![allow(clippy::type_complexity, reason = "short-lived tuples inside one function")]
 
 mod flow;
 mod leaf;
@@ -58,7 +71,7 @@ fn main() -> misstep::Result<()> {
       let base = image.pdata.map_or(0, |(base, ..)| base);
       let at = if at < base { base + at } else { at };
       let func = ix.function(at).context("no function there")?;
-      for event in scan::facts(&ix, &func).map(|facts| facts.events).unwrap_or_default() {
+      for event in scan::facts(&ix, &func).map_or_default(|facts| facts.events) {
          println!("{event:?}");
       }
       return Ok(());
