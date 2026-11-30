@@ -195,7 +195,7 @@ pub fn render(types: &[Type], source: &str) -> String {
       .collect::<Vec<_>>();
 
    let mut out = format!(
-      "//! Types recovered by structscan from `{source}`.\n//!\n//! Offsets are read from \
+      "//! Types recovered by underive from `{source}`.\n//!\n//! Offsets are read from \
        the binary's code. A struct's size is asserted where a loop over\n//! it gave the stride; \
        otherwise nothing past its last placed field is known.\n//! `_unknown_*` spans are bytes \
        no recovered field covers, padding or fields the\n//! derives skip. Integer signedness \

@@ -1,4 +1,4 @@
-//! `structscan <binary> [--json out.json] [--rust out.rs] [--type Name]`
+//! `underive <binary | setup.exe> [--entry Discord.exe] [--json out.json] [--rust out.rs] [--type Name]`
 //!
 //! Recovers Rust struct and enum shapes from a stripped binary by reading the
 //! code serde's and `#[derive(Debug)]`'s derives generate.
@@ -40,14 +40,20 @@ use phoenix_sigs::{
    },
 };
 
-const USAGE: &str = "usage: structscan <binary> [--json out.json] [--rust out.rs] [--type Name]";
+const USAGE: &str = "usage: underive <binary | setup.exe> [--entry Discord.exe] [--json out.json] \
+                     [--rust out.rs] [--type Name]";
 
 fn main() -> misstep::Result<()> {
    misstep::install_panic_hook();
    let args = env::args().skip(1).collect::<Vec<String>>();
    let path = args.first().context(USAGE)?;
    let started = Instant::now();
-   let data = fs::read(path).with_context(|| format!("reading {path}"))?;
+   let mut data = fs::read(path).with_context(|| format!("reading {path}"))?;
+   let entry = flag(&args, "--entry").unwrap_or("Discord.exe");
+   if let Some(inner) = unpack(&data, entry)? {
+      eprintln!("{path}: scanning the {entry} it carries ({} bytes)", inner.len());
+      data = inner;
+   }
    let parsed = BinaryFile::parse(path, &data)?;
    let image = parsed.image();
    let isa = match parsed.machine() {
@@ -153,4 +159,18 @@ fn print(ty: &model::Type) {
    for gap in &ty.gaps {
       println!("  unknown bytes +{:#x}..+{:#x} ({})", gap.start, gap.end, gap.end - gap.start);
    }
+}
+
+/// The `entry` a setup executable carries in the zip appended to it, or
+/// `None` for a file with no such zip or entry.
+fn unpack(data: &[u8], entry: &str) -> misstep::Result<Option<Vec<u8>>> {
+   let Ok(mut archive) = zip::ZipArchive::new(std::io::Cursor::new(data)) else {
+      return Ok(None);
+   };
+   let Ok(mut file) = archive.by_name(entry) else {
+      return Ok(None);
+   };
+   let mut inner = Vec::with_capacity(usize::try_from(file.size()).unwrap_or_default());
+   std::io::Read::read_to_end(&mut file, &mut inner).with_context(|| format!("unpacking {entry}"))?;
+   Ok(Some(inner))
 }

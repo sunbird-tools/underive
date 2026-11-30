@@ -1,4 +1,4 @@
-//! Runs `structscan` on the Discord builds this was made against and checks
+//! Runs `underive` on the Discord builds this was made against and checks
 //! offsets Sunbird's locators confirm independently. A missing binary skips
 //! its check, so this passes on machines without them.
 
@@ -14,13 +14,13 @@ fn types(binary: &PathBuf, name: &str) -> Option<Vec<Value>> {
       eprintln!("skipped: {} not found", binary.display());
       return None;
    }
-   let out = std::env::temp_dir().join(format!("structscan-test-{name}-{}.json", std::process::id()));
-   let status = Command::new(env!("CARGO_BIN_EXE_structscan"))
+   let out = std::env::temp_dir().join(format!("underive-test-{name}-{}.json", std::process::id()));
+   let status = Command::new(env!("CARGO_BIN_EXE_underive"))
       .arg(binary)
       .args(["--type", name, "--json"])
       .arg(&out)
       .status()
-      .expect("runs structscan");
+      .expect("runs underive");
    assert!(status.success());
    let json = serde_json::from_slice(&std::fs::read(&out).expect("reads output")).expect("json");
    std::fs::remove_file(&out).ok();
@@ -35,7 +35,7 @@ fn field<'a>(ty: &'a Value, name: &str) -> &'a Value {
 }
 
 fn windows() -> PathBuf {
-   std::env::var_os("STRUCTSCAN_WINDOWS").map_or_else(
+   std::env::var_os("UNDERIVE_WINDOWS").map_or_else(
       || {
          PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default())
             .join(r"DiscordPhoenix\app\Discord.exe")
@@ -45,7 +45,7 @@ fn windows() -> PathBuf {
 }
 
 fn linux() -> PathBuf {
-   std::env::var_os("STRUCTSCAN_LINUX")
+   std::env::var_os("UNDERIVE_LINUX")
       .map_or_else(|| PathBuf::from(r"E:\phoenix-build\linux-recon\discord-phoenix-2233"), PathBuf::from)
 }
 

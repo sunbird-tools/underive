@@ -1,0 +1,82 @@
+name: scan
+
+# Scans a Discord setup and commits what it recovers to the `results` branch,
+# one commit per scan, so `git log -p results` shows what changed between
+# builds or underive versions.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      url:
+        description: Windows x64 setup to scan (defaults to SETUP_URL below)
+        required: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: scan
+  cancel-in-progress: false
+
+env:
+  SETUP_URL: ${{ inputs.url || 'https://dl.redeem.saarland/desktop/gb71ec80/windows-x64-setup.exe' }}
+  CARGO_TERM_COLOR: always
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Download the setup
+        run: |
+          name=$(basename "$SETUP_URL")
+          curl -fsSL --retry 3 -o "$name" "$SETUP_URL"
+          echo "SETUP=$name" >> "$GITHUB_ENV"
+          # The path segment before the file name, `gb71ec80` for the default.
+          echo "BUILD=$(basename "$(dirname "$SETUP_URL")")" >> "$GITHUB_ENV"
+          ls -l "$name"
+
+      - name: Scan
+        run: |
+          mkdir -p scan/windows-x64
+          ./target/release/underive "$SETUP" \
+            --json scan/windows-x64/Discord.json --rust scan/windows-x64/Discord.rs
+          ./target/release/underive "$SETUP" > scan/windows-x64/Discord.txt
+          tail -1 scan/windows-x64/Discord.rs
+
+      - name: Check the Rust output compiles
+        run: rustc --edition 2021 --crate-type lib --emit=metadata -o "$RUNNER_TEMP/check.rmeta" scan/windows-x64/Discord.rs
+
+      - name: Commit to the results branch
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git ls-remote --exit-code --heads origin results > /dev/null; then
+            git fetch --depth 1 origin results
+            git worktree add out FETCH_HEAD
+            git -C out switch -c results
+          else
+            git worktree add --orphan -b results out
+          fi
+          mkdir -p out/windows-x64
+          cp scan/windows-x64/* out/windows-x64/
+          printf 'url: %s\nbuild: %s\nunderive: %s\n' "$SETUP_URL" "$BUILD" "$GITHUB_SHA" > out/BUILD
+          cd out
+          git add -A
+          if git diff --cached --quiet; then
+            echo "nothing changed"
+            exit 0
+          fi
+          git commit -q -m "results: $BUILD with underive ${GITHUB_SHA::7}"
+          git push origin results
+          printf '`%s` scanned with `%s`: %s\n' "$BUILD" "${GITHUB_SHA::7}" "$(tail -1 windows-x64/Discord.rs)" >> "$GITHUB_STEP_SUMMARY"

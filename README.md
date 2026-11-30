@@ -1,9 +1,9 @@
-# structscan
+# underive
 
 Recovers Rust struct and enum shapes from a stripped binary by reading the code serde's and `#[derive(Debug)]`'s derives generate. The first target is Discord's Desktop Phoenix (a Rust GPUI app).
 
 ```
-structscan <binary> [--json out.json] [--rust out.rs] [--type Name]
+underive <binary | setup.exe> [--entry Discord.exe] [--json out.json] [--rust out.rs] [--type Name]
 ```
 
 `--rust` writes the types as Rust source: `#[repr(C)]` structs with each placed field at its recovered offset and an `offset_of!` assertion per field, so the file compiles only if the layout matches. Unknown spans are byte padding. A field gets a real type when the guess pins its layout: a primitive, `RawVec<T>` (24-byte sequence), `RawSlice<T>` (16-byte sequence) or `RawPtr<T>` (8-byte `Box`/`&`/`Option` of one) pointing at another recovered struct, or that struct inline when its whole size is known and equals the field's. Everything else stays bytes with the guess in a comment. A field serializer that reaches a type's serializer through a loop marks the field as a sequence, and when the loop calls that serializer directly, its pointer step is `size_of` the type, which becomes a `size_of` assertion. Enums keep only their variant names, since neither derive reveals discriminants.
@@ -12,13 +12,19 @@ Without `--json` or `--rust` it prints each recovered type with its kind, fields
 
 ## Build
 
-`phoenix-sigs` and `phoenix-hook` come from the Sunbird checkout by path (`../../secresearch/discord/discordapk/phoenix-unlock`). On Windows they need the GNU toolchain set up as Sunbird's AGENTS.md describes, which `build.ps1` does (target dir `E:\phoenix-build\structscan-target`):
+A setup executable works as input too: its payload is a zip of zstd entries appended after the PE, and underive scans the `Discord.exe` inside it (or the entry `--entry` names) without writing it out.
+
+`phoenix-sigs` and `phoenix-hook` come from [Sunbird](https://github.com/sunbird-tools/sunbird), pinned to a commit in `Cargo.toml`. On Linux, `cargo build --release` is enough. On Windows they need the GNU toolchain set up as Sunbird's AGENTS.md describes, which `build.ps1` does (target dir `E:\phoenix-build\underive-target`):
 
 ```
 .\build.ps1                    # cargo build --release
 .\build.ps1 clippy --release
 .\build.ps1 test --release     # runs against the Discord binaries if present
 ```
+
+## CI
+
+`.github/workflows/scan.yml` builds underive on Linux, downloads a Windows setup (`SETUP_URL`, or the `url` input of a manual run), scans the `Discord.exe` inside it, checks that the generated Rust compiles, and commits `windows-x64/Discord.{rs,json,txt}` plus a `BUILD` note to the `results` branch. Every scan that changes anything is one commit there, so `git log -p results` or GitHub's compare view shows what a new build or an underive change moved.
 
 ## How it reads types
 
@@ -50,4 +56,4 @@ Every function is walked once on all cores (`src/flow.rs`). Registers carry cons
 ## Sunbird API gaps worked around locally
 
 - `index::flow::Val` has no "argument plus offset" value and keeps no stack slots, so `src/flow.rs` has its own walk.
-- `index::flow::calls` and `index::across` are crate-private. structscan matches calls on `Native` itself and lists every function through `Index::heads(0, ..)`, then splits them over threads itself.
+- `index::flow::calls` and `index::across` are crate-private. underive matches calls on `Native` itself and lists every function through `Index::heads(0, ..)`, then splits them over threads itself.

@@ -2,18 +2,22 @@
 [workspace]
 
 [package]
-name    = "structscan"
+name    = "underive"
 edition = "2024"
 version = "0.1.0"
-description = "Recovers Rust struct and enum shapes from a stripped binary via serde and Debug codegen"
+description = "Recovers Rust struct and enum shapes from a stripped binary by undoing what serde's and Debug's derives generated"
 
 [dependencies]
 iced-x86     = { default-features = false, features = [ "decoder", "instr_info", "intel", "std" ], version = "1.22" }
 misstep      = { features = [ "panic-hook", "pretty" ], version = "0.4.1" }
-phoenix-hook = { path = "../../secresearch/discord/discordapk/phoenix-unlock/crates/hook" }
-phoenix-sigs = { features = [ "file" ], path = "../../secresearch/discord/discordapk/phoenix-unlock/crates/sigs" }
+# Sunbird's binary loader and function index, pinned so a Sunbird change can't
+# shift results unnoticed.
+phoenix-hook = { git = "https://github.com/sunbird-tools/sunbird", rev = "62dde300c5ef7ff32ed6e241f0fa8535c745a363" }
+phoenix-sigs = { features = [ "file" ], git = "https://github.com/sunbird-tools/sunbird", rev = "62dde300c5ef7ff32ed6e241f0fa8535c745a363" }
 serde        = { features = [ "derive" ], version = "1" }
 serde_json   = "1"
+# Setup executables append their payload as a zip of zstd entries.
+zip          = { default-features = false, features = [ "zstd" ], version = "9" }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
