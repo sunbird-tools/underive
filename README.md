@@ -1,0 +1,51 @@
+# structscan
+
+Recovers Rust struct and enum shapes from a stripped binary by reading the code serde's and `#[derive(Debug)]`'s derives generate. The first target is Discord's Desktop Phoenix (a Rust GPUI app).
+
+```
+structscan <binary> [--json out.json] [--type Name]
+```
+
+It prints each recovered type with its kind, fields (name, offset, size, a type guess, and which derives saw it), enum variants, and the bytes between known fields that nothing covers. `--json` writes the same data as JSON, and `--type` keeps only types with that exact name. Every field also carries `type_fn`, the RVA of its Debug `fmt` or serde field serializer, so equal ids mean equal types even when the type has no name.
+
+## Build
+
+`phoenix-sigs` and `phoenix-hook` come from the Sunbird checkout by path (`../../secresearch/discord/discordapk/phoenix-unlock`). On Windows they need the GNU toolchain set up as Sunbird's AGENTS.md describes, which `build.ps1` does (target dir `E:\phoenix-build\structscan-target`):
+
+```
+.\build.ps1                    # cargo build --release
+.\build.ps1 clippy --release
+.\build.ps1 test --release     # runs against the Discord binaries if present
+```
+
+## How it reads types
+
+Every function is walked once on all cores (`src/flow.rs`). Registers carry constants, addresses, stack slots, and "entry argument plus offset" (including up to three loads through an argument), and stores to the stack are remembered. That way each call's arguments, register or stack, read as values. Call sites are then classified by argument shape alone (`src/scan.rs`), so no callee needs a symbol:
+
+| Shape | Gives |
+|---|---|
+| `serialize_struct(ser, "Name", len, n)` then `serialize_field(state, "key", len, &self.f)` | type name, wire keys in order, exact offsets |
+| `serialize_key(state, "key")` then `serialize_value(&self.f)` | the same, for map-backed serializers |
+| `serialize_*_variant(ser, "Enum", len, index, "Variant", len, ..)` | enum name, variant names and indices |
+| `debug_struct_field{N}_finish(f, "Name", ("a", &self.a, &vtable) * N)`, `debug_struct_fields_finish`, `debug_tuple_*` | Rust field names, offsets, sizes from the vtable's size word, types from its `fmt` |
+| `write_str(f, "Variant")` on the same formatter beside those | unit variants |
+| `deserialize_struct(de, "Name", len, &FIELDS, n)` | field names in order, no offsets |
+
+`src/model.rs` deduplicates monomorphized copies by name and shape, merges serde and Debug views of a type when their offsets agree (Debug lists every field under its Rust name; serde adds the wire key where `rename` changed it), adopts serializer copies whose `serialize_struct` call was inlined away when their keys and offsets match a named shape, and resolves field types. `src/leaf.rs` names leaf types from their Debug code: `bool` loads `"true"`/`"false"`; integers test the `{:x?}` flags; floats use SSE compares; `str` writes `'"'`; `String`, `&str`, `Arc<str>`, `Vec<T>` and `&[T]` are pointer/length forwarders into the `str` or slice `fmt`, which passes each element's vtable to `entry`; and `Option`/`Result` are recovered enums named by their variants.
+
+## Known limits
+
+- Offsets are read from the code, never summed, so they stay exact around fields a derive skips. Sizes come only from Debug vtables. A field without one shows `<=N`, the distance to the next known offset, and `unknown bytes` lists spans after a sized field that no recovered field starts in: padding, or a field serde skips and Debug never saw. Total struct size isn't recovered yet (drop glue, allocation sizes or memcpy lengths could supply it).
+- `#[serde(rename)]` shows up as `wire`, and only where Debug also saw the field.
+- `skip_serializing_if` fields are found (they sit behind a branch). `flatten` and `serialize_with` fields get the offset of what the wrapper points at.
+- Fields serialized without passing a pointer (unit enums matched inline into a string, for example) have no offset.
+- Integers are named by width only (`u64/i64`). Signedness isn't read.
+- Debug doesn't print enum names. An enum is named when its variant set equals a serde enum's, or is `Option`, `Result` or `Cow`. Otherwise it shows as `enum{A|B|...}`.
+- Types sharing a name across modules (there are many `Message`s) stay separate shapes under the same name.
+- On the Linux build, serde_json's `deserialize_struct` is inlined and the `FIELDS` tables are gone, so Deserialize contributes almost nothing there.
+- arm64 (macOS) is experimental: outlined stubs are flattened through Sunbird's `flat_steps`, and offsets agree with x86-64 where checked, but leaf-type signatures are x86-only, so type guesses there are wrong or missing.
+
+## Sunbird API gaps worked around locally
+
+- `index::flow::Val` has no "argument plus offset" value and keeps no stack slots, so `src/flow.rs` has its own walk.
+- `index::flow::calls` and `index::across` are crate-private. structscan matches calls on `Native` itself and lists every function through `Index::heads(0, ..)`, then splits them over threads itself.
