@@ -51,6 +51,7 @@ Every function is walked once on all cores (`src/flow.rs`). Registers carry cons
 - Debug doesn't print enum names. An enum is named when its variant set equals a serde enum's, or is `Option`, `Result` or `Cow`. Otherwise it shows as `enum{A|B|...}`.
 - Types sharing a name across modules (there are many `Message`s) stay separate shapes under the same name.
 - On the Linux build, serde_json's `deserialize_struct` is inlined and the `FIELDS` tables are gone, so Deserialize contributes almost nothing there.
+- Android: scan the `liblibdiscord_wasm_host.so` from an APK's `config.x86_64` split (native Rust despite the name). Most serde serializers there have `serialize_struct` inlined and the types have no Debug impl to name them, so far fewer types come out named than on desktop (1,003 types on 356207 against 4,740 on Windows). The unnamed serializers are found but dropped, `Message` among them, with the same offsets as desktop.
 - arm64 (macOS) is experimental: outlined stubs are flattened through Sunbird's `flat_steps`, and offsets agree with x86-64 where checked, but leaf-type signatures are x86-only, so type guesses there are wrong or missing.
 
 ## Sunbird API gaps worked around locally

@@ -54,7 +54,10 @@ fn main() -> misstep::Result<()> {
       eprintln!("{path}: scanning the {entry} it carries ({} bytes)", inner.len());
       data = inner;
    }
-   let parsed = BinaryFile::parse(path, &data)?;
+   let mut parsed = BinaryFile::parse(path, &data)?;
+   if let BinaryFile::Elf(elf) = &mut parsed {
+      code_only(&mut elf.image);
+   }
    let image = parsed.image();
    let isa = match parsed.machine() {
       Machine::X86_64 => {
@@ -159,6 +162,33 @@ fn print(ty: &model::Type) {
    for gap in &ty.gaps {
       println!("  unknown bytes +{:#x}..+{:#x} ({})", gap.start, gap.end, gap.end - gap.start);
    }
+}
+
+/// Marks code as starting at the first function the unwind table lists.
+/// Android's lld maps `.rodata` into the executable segment ahead of `.text`,
+/// where every string would otherwise read as code and fail as a name.
+/// `.plt` after `.text` has no unwind entries, so the end stays.
+fn code_only(image: &mut phoenix_hook::image::Image<'_>) {
+   let Some(&(lo, _)) = image.functions().first() else {
+      return;
+   };
+   let mut split = Vec::with_capacity(image.segments.len() + 1);
+   for segment in std::mem::take(&mut image.segments) {
+      if !segment.executable || !segment.contains(lo) || segment.addr == lo {
+         split.push(segment);
+         continue;
+      }
+      let cut = lo - segment.addr;
+      for (executable, bytes) in [(false, &segment.bytes[..cut]), (true, &segment.bytes[cut..])] {
+         split.push(phoenix_hook::image::Segment {
+            addr: if executable { lo } else { segment.addr },
+            bytes: std::borrow::Cow::Owned(bytes.to_vec()),
+            executable,
+            writable: segment.writable,
+         });
+      }
+   }
+   image.segments = split;
 }
 
 /// The `entry` a setup executable carries in the zip appended to it, or
