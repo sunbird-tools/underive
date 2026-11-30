@@ -122,6 +122,9 @@ struct DbgField {
    size:   Option<usize>,
    /// `fmt` of the field's own type, through `&T`'s forwarder.
    fmt:    usize,
+   /// Debug saw the field through `&` and `fmt` is still `&T`'s, with `T`'s
+   /// inlined: its size is a reference's, not the field's.
+   by_ref: bool,
 }
 
 #[derive(Clone, Default)]
@@ -431,14 +434,14 @@ struct Names<'a> {
 
 impl Names<'_> {
    fn field(&self, f: &DbgField, depth: usize) -> Field {
-      let size = f.size.or_else(|| self.fmt_size.get(&f.fmt).copied());
+      let size = f.size.or_else(|| (!f.by_ref).then(|| self.fmt_size.get(&f.fmt).copied()).flatten());
       Field {
          name:     f.name.clone(),
          wire:     None,
          offset:   f.off,
          size,
          max_size: None,
-         ty:       self.ty(f.fmt, size, depth),
+         ty:       self.ty(f.fmt, size, depth, f.by_ref),
          type_fn:  Some(format!("fmt:{:#x}", f.fmt - self.base)),
          sources:  BTreeSet::from([Source::Debug]),
       }
@@ -446,14 +449,14 @@ impl Names<'_> {
 
    /// The name of the type whose Debug `fmt` is `fmt`: a recovered type,
    /// generic enums with their payload's type, or a primitive or collection.
-   fn ty(&self, fmt: usize, size: Option<usize>, depth: usize) -> Option<String> {
+   fn ty(&self, fmt: usize, size: Option<usize>, depth: usize, by_ref: bool) -> Option<String> {
       let fmt = self.leaves.canon(fmt);
-      let size = size.or_else(|| self.fmt_size.get(&fmt).copied());
+      let size = size.or_else(|| (!by_ref).then(|| self.fmt_size.get(&fmt).copied()).flatten());
       let nested = |fmt: usize| {
          if depth >= 3 {
             return "_".to_owned();
          }
-         self.ty(fmt, None, depth + 1).unwrap_or_else(|| "?".to_owned())
+         self.ty(fmt, None, depth + 1, false).unwrap_or_else(|| "?".to_owned())
       };
       let Some(&owner) = self.fmt_owner.get(&fmt) else {
          let (found, access) = self.leaves.leaf(fmt)?;
@@ -670,6 +673,7 @@ fn read_debug(leaves: &Leaves<'_>, fact: &Facts) -> Option<DbgType> {
          off:  offset(f.ptr, this),
          size: (!f.ptr.is_some_and(|p| p.indirect)).then_some(f.vtable.size),
          fmt:  leaves.canon(f.vtable.fmt),
+         by_ref: f.ptr.is_some_and(|p| p.indirect) && leaves.canon(f.vtable.fmt) == f.vtable.fmt,
       }
    };
    let distinct = calls.iter().map(|c| c.0).collect::<BTreeSet<_>>();
