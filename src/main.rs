@@ -1,4 +1,4 @@
-//! `underive <binary | setup.exe> [--entry Discord.exe] [--json out.json] [--rust out.rs] [--type Name]`
+//! `underive <binary | setup.exe> [--entry Discord.exe] [--json out.json] [--rust out.rs] [--type Name] [--names other.json]`
 //!
 //! Recovers Rust struct and enum shapes from a stripped binary by reading the
 //! code serde's and `#[derive(Debug)]`'s derives generate.
@@ -41,7 +41,7 @@ use phoenix_sigs::{
 };
 
 const USAGE: &str = "usage: underive <binary | setup.exe> [--entry Discord.exe] [--json out.json] \
-                     [--rust out.rs] [--type Name]";
+                     [--rust out.rs] [--type Name] [--names other.json]";
 
 fn main() -> misstep::Result<()> {
    misstep::install_panic_hook();
@@ -91,7 +91,11 @@ fn main() -> misstep::Result<()> {
    }
    let facts = scan::all(&ix);
    eprintln!("{} functions with events, scanned in {:.1?}", facts.len(), started.elapsed());
-   let mut types = model::build(&ix, &facts);
+   let reference = match flag(&args, "--names") {
+      Some(other) => names(other)?,
+      None => Vec::new(),
+   };
+   let mut types = model::build(&ix, &facts, &reference);
    eprintln!("{} types, built in {:.1?}", types.len(), started.elapsed());
    if let Some(name) = flag(&args, "--type") {
       types.retain(|ty| ty.name == name);
@@ -112,6 +116,30 @@ fn main() -> misstep::Result<()> {
       }
    }
    Ok(())
+}
+
+/// Each struct in another build's `--json` output with its wire keys at their
+/// offsets.
+fn names(path: &str) -> misstep::Result<Vec<model::Reference>> {
+   let json: serde_json::Value =
+      serde_json::from_slice(&fs::read(path).with_context(|| format!("reading {path}"))?)?;
+   let types = json.as_array().context("--names wants underive's --json output")?;
+   Ok(types
+      .iter()
+      .filter(|ty| ty["kind"] == "struct")
+      .filter_map(|ty| {
+         let fields = ty["fields"]
+            .as_array()?
+            .iter()
+            .filter_map(|f| {
+               let key = f["wire"].as_str().or_else(|| f["name"].as_str())?;
+               Some((key.to_owned(), usize::try_from(f["offset"].as_u64()?).ok()?))
+            })
+            .collect::<Vec<_>>();
+         let name = ty["name"].as_str()?.to_owned();
+         (!fields.is_empty()).then_some((name, fields))
+      })
+      .collect())
 }
 
 fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {

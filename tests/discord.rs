@@ -97,3 +97,39 @@ fn leaf_types_and_sizes() {
    assert_eq!(field(voice, "deaf")["ty"], "bool");
    assert_eq!(field(voice, "guild_id")["ty"], "Option<u64/i64>");
 }
+
+/// Android's `Message` serializer passes no name and has no Debug impl, so
+/// its name comes from the Windows scan through `--names`.
+#[test]
+fn android_message_named_from_desktop() {
+   let android = std::env::var_os("UNDERIVE_ANDROID").map_or_else(
+      || PathBuf::from(r"C:\Users\manti\Desktop\secresearch\discord\discordapk\356207\liblibdiscord_wasm_host.so"),
+      PathBuf::from,
+   );
+   if !android.exists() || !windows().exists() {
+      eprintln!("skipped: needs both the Android library and the Windows binary");
+      return;
+   }
+   let reference = std::env::temp_dir().join(format!("underive-test-names-{}.json", std::process::id()));
+   let status = Command::new(env!("CARGO_BIN_EXE_underive")).arg(windows()).arg("--json").arg(&reference).status();
+   assert!(status.expect("runs underive").success());
+   let out = std::env::temp_dir().join(format!("underive-test-android-{}.json", std::process::id()));
+   let status = Command::new(env!("CARGO_BIN_EXE_underive"))
+      .arg(&android)
+      .args(["--type", "Message", "--names"])
+      .arg(&reference)
+      .arg("--json")
+      .arg(&out)
+      .status();
+   assert!(status.expect("runs underive").success());
+   let found: Vec<Value> = serde_json::from_slice(&std::fs::read(&out).expect("reads output")).expect("json");
+   std::fs::remove_file(&out).ok();
+   std::fs::remove_file(&reference).ok();
+   let message = found
+      .iter()
+      .find(|ty| ty["fields"].as_array().is_some_and(|f| f.len() > 40))
+      .expect("the gateway Message");
+   assert!(message["sources"].as_array().is_some_and(|s| s.iter().any(|s| s == "reference")));
+   assert_eq!(field(message, "id")["offset"], 0x1d8);
+   assert_eq!(field(message, "channel_id")["offset"], 0x1e0);
+}

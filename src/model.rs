@@ -40,6 +40,9 @@ pub enum Source {
    Serialize,
    Debug,
    Deserialize,
+   /// The name came from a `--names` scan of another build whose struct has
+   /// the same wire keys at the same offsets.
+   Reference,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -124,6 +127,8 @@ struct SerStruct {
    name:   String,
    fields: Vec<SerField>,
    funcs:  Vec<usize>,
+   /// Named from the `--names` reference, not this binary.
+   borrowed: bool,
 }
 
 #[derive(Clone)]
@@ -177,7 +182,10 @@ fn this(ptrs: impl Iterator<Item = Ptr>) -> Option<Base> {
    counts.into_iter().max_by_key(|&(_, count)| count).map(|(base, _)| base)
 }
 
-pub fn build(ix: &Index<'_>, facts: &[Facts]) -> Vec<Type> {
+/// A struct from another build's scan: its name and each wire key's offset.
+pub type Reference = (String, Vec<(String, usize)>);
+
+pub fn build(ix: &Index<'_>, facts: &[Facts], reference: &[Reference]) -> Vec<Type> {
    let rva = |at: usize| format!("{:#x}", at - ix.image.pdata.map_or(0, |(base, ..)| base));
    let mut ser_structs = Vec::new();
    let mut ser_enums = BTreeMap::<String, SerEnum>::new();
@@ -231,7 +239,7 @@ pub fn build(ix: &Index<'_>, facts: &[Facts]) -> Vec<Type> {
    };
    let ser_structs = dedupe(ser_structs, ser_key);
    let mut ser_structs = ser_structs;
-   adopt(anon, &mut ser_structs, &dbg, &mut ser_owner);
+   adopt(anon, &mut ser_structs, &dbg, reference, &mut ser_owner);
    let ser_structs = dedupe(ser_structs, ser_key);
    let dbg = dedupe(dbg, |d| {
       format!(
@@ -381,6 +389,9 @@ pub fn build(ix: &Index<'_>, facts: &[Facts]) -> Vec<Type> {
       let mut fields = Vec::new();
       let mut funcs = s.funcs.clone();
       let mut sources = BTreeSet::from([Source::Serialize]);
+      if s.borrowed {
+         sources.insert(Source::Reference);
+      }
       if let Some((at, _)) = best {
          used_dbg.insert(at);
          sources.insert(Source::Debug);
@@ -656,12 +667,14 @@ fn add_deserialize(types: &mut Vec<Type>, name: String, entries: Vec<String>, fu
 }
 
 /// Names each anonymous serializer copy after the named serde shape, or else
-/// the Debug struct, whose fields sit at the same offsets under the same names
-/// for at least 3 in 4 of its placed fields; drops the rest.
+/// the Debug struct, or else the `--names` reference struct, whose fields sit
+/// at the same offsets under the same names for at least 3 in 4 of its placed
+/// fields; drops the rest.
 fn adopt(
    anon: Vec<SerStruct>,
    named: &mut Vec<SerStruct>,
    dbg: &[DbgType],
+   reference: &[Reference],
    owner: &mut HashMap<usize, String>,
 ) {
    // Each (name, offset) to the shapes holding it.
@@ -681,6 +694,12 @@ fn adopt(
                debug_at.entry((f.name.clone(), off)).or_default().push(at);
             }
          }
+      }
+   }
+   let mut reference_at = HashMap::<(String, usize), Vec<usize>>::new();
+   for (at, (_, fields)) in reference.iter().enumerate() {
+      for (key, off) in fields {
+         reference_at.entry((key.clone(), *off)).or_default().push(at);
       }
    }
    let best = |a: &SerStruct, index: &HashMap<(String, usize), Vec<usize>>| {
@@ -720,9 +739,41 @@ fn adopt(
             name: name.clone(),
             ..a
          });
+      } else if let Some(name) = from_reference(&a, &reference_at, reference) {
+         for &func in &a.funcs {
+            owner.entry(func).or_insert_with(|| name.clone());
+         }
+         adopted.push(SerStruct {
+            name: name.clone(),
+            borrowed: true,
+            ..a
+         });
       }
    }
    named.extend(adopted);
+}
+
+/// The reference struct name holding most of `a`'s placed fields at the same
+/// offsets, at least 2 and 3 in 4, when no other name ties it. Unrelated
+/// small structs share keys at equal offsets (`ForumTag` and
+/// `CreateChannelTag`), and the tie rule keeps them unnamed: on Android 356207
+/// against Windows it named 107 of the natively named types right and 2 wrong.
+fn from_reference<'r>(
+   a: &SerStruct,
+   index: &HashMap<(String, usize), Vec<usize>>,
+   reference: &'r [Reference],
+) -> Option<&'r String> {
+   let mut counts = HashMap::<usize, usize>::new();
+   for f in &a.fields {
+      for &at in f.off.and_then(|off| index.get(&(f.key.clone(), off))).into_iter().flatten() {
+         *counts.entry(at).or_default() += 1;
+      }
+   }
+   let placed = a.fields.iter().filter(|f| f.off.is_some()).count();
+   let top = counts.values().copied().filter(|&count| count >= 2 && count * 4 >= placed * 3).max()?;
+   let mut names = counts.iter().filter(|&(_, &count)| count == top).map(|(&at, _)| &reference[at].0);
+   let name = names.next()?;
+   names.all(|other| other == name).then_some(name)
 }
 
 struct Names<'a> {
@@ -937,6 +988,7 @@ fn read_serde(
       };
       into.push(SerStruct {
          name: name.unwrap_or_default(),
+         borrowed: false,
          fields: fields
             .into_iter()
             .map(|(key, ptr, callee)| {
