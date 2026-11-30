@@ -28,7 +28,7 @@ jobs:
   scan:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -73,7 +73,8 @@ jobs:
           printf 'url: %s\nbuild: %s\nunderive: %s\n' "$SETUP_URL" "$BUILD" "$GITHUB_SHA" > out/BUILD
           cd out
           git add -A
-          if git diff --cached --quiet; then
+          # A new underive commit alone changes only BUILD: no commit then.
+          if git diff --cached --quiet -- windows-x64; then
             echo "nothing changed"
             exit 0
           fi
