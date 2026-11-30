@@ -1,4 +1,4 @@
-//! `structscan <binary> [--json out.json] [--type Name]`
+//! `structscan <binary> [--json out.json] [--rust out.rs] [--type Name]`
 //!
 //! Recovers Rust struct and enum shapes from a stripped binary by reading the
 //! code serde's and `#[derive(Debug)]`'s derives generate.
@@ -16,6 +16,7 @@
 mod flow;
 mod leaf;
 mod model;
+mod rust;
 mod scan;
 
 use std::{
@@ -39,7 +40,7 @@ use phoenix_sigs::{
    },
 };
 
-const USAGE: &str = "usage: structscan <binary> [--json out.json] [--type Name]";
+const USAGE: &str = "usage: structscan <binary> [--json out.json] [--rust out.rs] [--type Name]";
 
 fn main() -> misstep::Result<()> {
    misstep::install_panic_hook();
@@ -86,9 +87,17 @@ fn main() -> misstep::Result<()> {
    if let Some(name) = flag(&args, "--type") {
       types.retain(|ty| ty.name == name);
    }
-   if let Some(out) = flag(&args, "--json") {
+   let (json, rust) = (flag(&args, "--json"), flag(&args, "--rust"));
+   if let Some(out) = json {
       fs::write(out, serde_json::to_vec_pretty(&types)?).with_context(|| format!("writing {out}"))?;
-   } else {
+   }
+   if let Some(out) = rust {
+      let source = std::path::Path::new(path)
+         .file_name()
+         .map_or_else(|| path.clone(), |name| name.to_string_lossy().into_owned());
+      fs::write(out, rust::render(&types, &source)).with_context(|| format!("writing {out}"))?;
+   }
+   if json.is_none() && rust.is_none() {
       for ty in &types {
          print(ty);
       }

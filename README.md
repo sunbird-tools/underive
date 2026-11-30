@@ -3,10 +3,12 @@
 Recovers Rust struct and enum shapes from a stripped binary by reading the code serde's and `#[derive(Debug)]`'s derives generate. The first target is Discord's Desktop Phoenix (a Rust GPUI app).
 
 ```
-structscan <binary> [--json out.json] [--type Name]
+structscan <binary> [--json out.json] [--rust out.rs] [--type Name]
 ```
 
-It prints each recovered type with its kind, fields (name, offset, size, a type guess, and which derives saw it), enum variants, and the bytes between known fields that nothing covers. `--json` writes the same data as JSON, and `--type` keeps only types with that exact name. Every field also carries `type_fn`, the RVA of its Debug `fmt` or serde field serializer, so equal ids mean equal types even when the type has no name.
+`--rust` writes the types as Rust source: `#[repr(C)]` structs with each placed field at its recovered offset (byte padding over unknown spans, primitives where the guess is one, bytes otherwise) and an `offset_of!` assertion per field, so the file compiles only if the layout matches. Enums keep only their variant names, since neither derive reveals discriminants.
+
+Without `--json` or `--rust` it prints each recovered type with its kind, fields (name, offset, size, a type guess, and which derives saw it), enum variants, and the bytes between known fields that nothing covers. `--json` writes the same data as JSON, and `--type` keeps only types with that exact name. Every field also carries `type_fn`, the RVA of its Debug `fmt` or serde field serializer, so equal ids mean equal types even when the type has no name.
 
 ## Build
 
