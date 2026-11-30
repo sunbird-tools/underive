@@ -156,6 +156,7 @@ pub fn build(ix: &Index<'_>, facts: &[Facts]) -> Vec<Type> {
    let mut dbg = Vec::new();
    // Which serde type each function serializes, for nested field types.
    let mut ser_owner = HashMap::<usize, String>::new();
+   let mut anon = Vec::new();
    let leaves = Leaves::new(ix);
    // Each deserialize table by type name, with the functions passing it.
    let mut de = BTreeMap::<(String, Vec<String>), Vec<usize>>::new();
@@ -167,7 +168,7 @@ pub fn build(ix: &Index<'_>, facts: &[Facts]) -> Vec<Type> {
       }
    }
    for fact in facts {
-      read_serde(fact, &mut ser_structs, &mut ser_enums, &mut ser_owner);
+      read_serde(fact, &mut ser_structs, &mut anon, &mut ser_enums, &mut ser_owner);
       dbg.extend(read_debug(&leaves, fact));
    }
    // Sizes of types seen by value, for the fields Debug only saw through `&`.
@@ -189,7 +190,7 @@ pub fn build(ix: &Index<'_>, facts: &[Facts]) -> Vec<Type> {
       .filter_map(|(fmt, size)| Some((fmt, size?)))
       .collect::<HashMap<usize, usize>>();
 
-   let ser_structs = dedupe(ser_structs, |s| {
+   let ser_key = |s: &SerStruct| {
       format!(
          "{}|{}",
          s.name,
@@ -199,7 +200,11 @@ pub fn build(ix: &Index<'_>, facts: &[Facts]) -> Vec<Type> {
             .collect::<Vec<_>>()
             .join(",")
       )
-   });
+   };
+   let ser_structs = dedupe(ser_structs, ser_key);
+   let mut ser_structs = ser_structs;
+   adopt(anon, &mut ser_structs, &dbg, &mut ser_owner);
+   let ser_structs = dedupe(ser_structs, ser_key);
    let dbg = dedupe(dbg, |d| {
       format!(
          "{:?}|{}",
@@ -527,6 +532,76 @@ fn add_deserialize(types: &mut Vec<Type>, name: String, entries: Vec<String>, fu
    }
 }
 
+/// Names each anonymous serializer copy after the named serde shape, or else
+/// the Debug struct, whose fields sit at the same offsets under the same names
+/// for at least 3 in 4 of its placed fields; drops the rest.
+fn adopt(
+   anon: Vec<SerStruct>,
+   named: &mut Vec<SerStruct>,
+   dbg: &[DbgType],
+   owner: &mut HashMap<usize, String>,
+) {
+   // Each (name, offset) to the shapes holding it.
+   let mut serde_at = HashMap::<(String, usize), Vec<usize>>::new();
+   for (at, s) in named.iter().enumerate() {
+      for f in &s.fields {
+         if let Some(off) = f.off {
+            serde_at.entry((f.key.clone(), off)).or_default().push(at);
+         }
+      }
+   }
+   let mut debug_at = HashMap::<(String, usize), Vec<usize>>::new();
+   for (at, d) in dbg.iter().enumerate() {
+      if d.name.is_some() {
+         for f in &d.variants[0].1 {
+            if let Some(off) = f.off {
+               debug_at.entry((f.name.clone(), off)).or_default().push(at);
+            }
+         }
+      }
+   }
+   let best = |a: &SerStruct, index: &HashMap<(String, usize), Vec<usize>>| {
+      let mut counts = HashMap::<usize, usize>::new();
+      for f in &a.fields {
+         for &at in f.off.and_then(|off| index.get(&(f.key.clone(), off))).into_iter().flatten() {
+            *counts.entry(at).or_default() += 1;
+         }
+      }
+      let placed = a.fields.iter().filter(|f| f.off.is_some()).count();
+      counts
+         .into_iter()
+         .filter(|&(_, count)| count >= 2 && count * 4 >= placed * 3)
+         .max_by_key(|&(at, count)| (count, std::cmp::Reverse(at)))
+         .map(|(at, _)| at)
+   };
+   let mut adopted = Vec::new();
+   for a in anon {
+      if let Some(at) = best(&a, &serde_at) {
+         let s = &mut named[at];
+         for f in a.fields {
+            if !s.fields.iter().any(|known| known.key == f.key) {
+               s.fields.push(f);
+            }
+         }
+         for &func in &a.funcs {
+            owner.entry(func).or_insert_with(|| s.name.clone());
+         }
+         s.funcs.extend(a.funcs);
+      } else if let Some(at) = best(&a, &debug_at)
+         && let Some(name) = &dbg[at].name
+      {
+         for &func in &a.funcs {
+            owner.entry(func).or_insert_with(|| name.clone());
+         }
+         adopted.push(SerStruct {
+            name: name.clone(),
+            ..a
+         });
+      }
+   }
+   named.extend(adopted);
+}
+
 struct Names<'a> {
    base:      usize,
    leaves:    &'a Leaves<'a>,
@@ -595,6 +670,7 @@ impl Names<'_> {
 fn read_serde(
    fact: &Facts,
    structs: &mut Vec<SerStruct>,
+   anon: &mut Vec<SerStruct>,
    enums: &mut BTreeMap<String, SerEnum>,
    owner: &mut HashMap<usize, String>,
 ) {
@@ -604,8 +680,11 @@ fn read_serde(
       Struct(usize),
       Variant(String, u64),
    }
-   let mut open = Open::None;
-   let mut groups: Vec<(String, Vec<(String, Option<Ptr>, Option<usize>)>)> = Vec::new();
+   // Fields before any name call: a copy whose `serialize_struct` was
+   // inlined away, named later if its shape matches a named one.
+   let mut open = Open::Struct(0);
+   let mut groups: Vec<(Option<String>, Vec<(String, Option<Ptr>, Option<usize>)>)> =
+      vec![(None, Vec::new())];
    let mut variant_fields: Vec<((String, u64), Vec<(String, Option<Ptr>, Option<usize>)>)> =
       Vec::new();
    let mut variants = Vec::<(String, u64, String, Option<Ptr>)>::new();
@@ -632,7 +711,7 @@ fn read_serde(
             last_unpaired = false;
          },
          Event::SerName { name } => {
-            groups.push((name.clone(), Vec::new()));
+            groups.push((Some(name.clone()), Vec::new()));
             open = Open::Struct(groups.len() - 1);
             last_unpaired = false;
          },
@@ -689,10 +768,15 @@ fn read_serde(
       if fields.is_empty() {
          continue;
       }
-      owner.entry(fact.func).or_insert_with(|| name.clone());
       let this = this(fields.iter().filter_map(|f| f.1));
-      structs.push(SerStruct {
-         name,
+      let into = if let Some(name) = &name {
+         owner.entry(fact.func).or_insert_with(|| name.clone());
+         &mut *structs
+      } else {
+         &mut *anon
+      };
+      into.push(SerStruct {
+         name: name.unwrap_or_default(),
          fields: fields
             .into_iter()
             .map(|(key, ptr, callee)| {
