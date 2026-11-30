@@ -16,6 +16,7 @@ use std::collections::HashMap;
 
 use phoenix_sigs::index::{
    Func,
+   Index,
    Isa,
    Native,
    Op,
@@ -91,6 +92,14 @@ fn calls(step: &Step) -> bool {
       )
 }
 
+/// A jump through a register or table, which [`Op`] leaves as [`Op::Other`].
+const fn jumps_away(step: &Step) -> bool {
+   matches!(
+      step.native,
+      Native::X86(iced_x86::Mnemonic::Jmp) | Native::Arm64(phoenix_hook::arm64::Insn::Br { .. })
+   )
+}
+
 /// Where argument `index` sits relative to the stack pointer at the call or
 /// jump, past the ones passed in registers.
 fn stack_arg(isa: Isa, index: usize, tail: bool) -> Option<isize> {
@@ -108,7 +117,8 @@ fn stack_arg(isa: Isa, index: usize, tail: bool) -> Option<isize> {
 
 /// Walks `func`, calling `visit(call, slot)` at each call and tail jump, where
 /// `slot(at)` reads the stack slot at entry `sp + at` as last stored.
-pub fn walk(isa: Isa, func: &Func<'_>, mut visit: impl FnMut(&Call, &dyn Fn(isize) -> Val)) {
+pub fn walk(ix: &Index<'_>, func: &Func<'_>, mut visit: impl FnMut(&Call, &dyn Fn(isize) -> Val)) {
+   let isa = ix.isa;
    let steps = func.steps();
    let sp = usize::from(isa.sp());
    let mut regs: Regs = [Val::Unknown; 32];
@@ -126,6 +136,9 @@ pub fn walk(isa: Isa, func: &Func<'_>, mut visit: impl FnMut(&Call, &dyn Fn(isiz
    let mut epoch = 0_u32;
    let mut incoming = HashMap::<usize, Regs>::new();
    let mut ended = false;
+   // The registers at the last jump through a table: a block nothing falls
+   // or branches into is one of its arms.
+   let mut dispatch = None::<Regs>;
    for step in &steps {
       if ended {
          epoch += 1;
@@ -136,6 +149,8 @@ pub fn walk(isa: Isa, func: &Func<'_>, mut visit: impl FnMut(&Call, &dyn Fn(isiz
          } else {
             meet(&mut regs, &joined);
          }
+      } else if ended && let Some(table) = dispatch {
+         regs = table;
       }
       ended = false;
 
@@ -271,7 +286,15 @@ pub fn walk(isa: Isa, func: &Func<'_>, mut visit: impl FnMut(&Call, &dyn Fn(isiz
             ended = true;
          },
          Op::Ret => ended = true,
+         Op::Other if jumps_away(step) => {
+            dispatch = Some(regs);
+            ended = true;
+         },
          _ => {},
+      }
+      // System V callers push stack arguments.
+      if let (Some(pushed), Val::Stack(at)) = (pushed(ix, step, &before), before[sp]) {
+         slots.insert(at - 8, (pushed, epoch));
       }
       if calls(step) {
          epoch += 1;
@@ -285,6 +308,28 @@ pub fn walk(isa: Isa, func: &Func<'_>, mut visit: impl FnMut(&Call, &dyn Fn(isiz
          regs[usize::from(reg)] = before[usize::from(reg)].offset(by);
       }
    }
+}
+
+/// What an x86 `push` stores.
+fn pushed(ix: &Index<'_>, step: &Step, regs: &Regs) -> Option<Val> {
+   use iced_x86::{
+      Decoder,
+      DecoderOptions,
+      OpKind,
+   };
+   if !matches!(step.native, Native::X86(iced_x86::Mnemonic::Push)) {
+      return None;
+   }
+   let bytes = ix.image.read(step.at, usize::from(step.len))?;
+   let insn = Decoder::with_ip(64, bytes, step.at as u64, DecoderOptions::NONE).decode();
+   Some(match insn.op0_kind() {
+      OpKind::Register => {
+         let full = insn.op0_register().full_register();
+         if full.is_gpr64() { regs[full.number()] } else { Val::Unknown }
+      },
+      OpKind::Immediate8to64 | OpKind::Immediate32to64 => Val::Imm(insn.immediate(0)),
+      _ => Val::Unknown,
+   })
 }
 
 fn meet(into: &mut Regs, other: &Regs) {

@@ -101,6 +101,8 @@ pub enum Payload {
 pub struct Facts {
    pub func:   usize,
    pub events: Vec<Event>,
+   /// Each event's first argument: the formatter for Debug's calls.
+   pub recv:   Vec<Val>,
 }
 
 /// The facts of every function with any event, on all cores.
@@ -135,15 +137,19 @@ pub fn all(ix: &Index<'_>) -> Vec<Facts> {
 }
 
 pub fn facts(ix: &Index<'_>, func: &Func<'_>) -> Option<Facts> {
-   let mut events = Vec::new();
-   flow::walk(ix.isa, func, |call, slot| {
-      events.extend(event(ix, call, slot));
+   let (mut events, mut recv) = (Vec::new(), Vec::new());
+   flow::walk(ix, func, |call, slot| {
+      if let Some(found) = event(ix, call, slot) {
+         events.push(found);
+         recv.push(call.args[0]);
+      }
    });
    events.iter().any(|event| !matches!(event, Event::Str { .. } | Event::SerValue { .. })).then(
       || {
          Facts {
             func: func.start,
             events,
+            recv,
          }
       },
    )

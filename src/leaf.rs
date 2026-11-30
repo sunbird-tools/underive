@@ -208,7 +208,7 @@ impl<'a> Leaves<'a> {
       let func = ix.function(fmt).filter(|func| func.start == fmt && func.size() < 0x400)?;
       let look = |func: &phoenix_sigs::index::Func<'_>| {
          let mut seen = None;
-         flow::walk(ix.isa, func, |call, _| {
+         flow::walk(ix, func, |call, _| {
             if seen.is_some() {
                return;
             }

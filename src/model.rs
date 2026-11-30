@@ -11,6 +11,7 @@ use phoenix_sigs::index::Index;
 use serde::Serialize;
 
 use crate::{
+   flow::Val,
    leaf::{
       self,
       Leaves,
@@ -834,17 +835,22 @@ fn read_serde(
 
 fn read_debug(leaves: &Leaves<'_>, fact: &Facts) -> Option<DbgType> {
    let mut calls = Vec::<(&String, bool, &Vec<DebugField>)>::new();
-   // Lone names, with any pointer the call also took.
-   let mut lone = Vec::<(&String, Option<Ptr>)>::new();
-   for event in &fact.events {
+   let mut formatters = Vec::new();
+   // Lone names, with the receiver they were passed.
+   let mut lone = Vec::<(&String, Val)>::new();
+   for (event, &recv) in fact.events.iter().zip(&fact.recv) {
       match event {
          Event::Debug {
             name,
             tuple,
             fields,
-         } => calls.push((name, *tuple, fields)),
-         Event::Str { name } | Event::SerName { name } => lone.push((name, None)),
-         Event::SerField { key, ptr, .. } => lone.push((key, *ptr)),
+         } => {
+            calls.push((name, *tuple, fields));
+            formatters.push(recv);
+         },
+         Event::Str { name } | Event::SerName { name } | Event::SerField { key: name, .. } => {
+            lone.push((name, recv));
+         },
          _ => {},
       }
    }
@@ -852,10 +858,19 @@ fn read_debug(leaves: &Leaves<'_>, fact: &Facts) -> Option<DbgType> {
       return None;
    }
    let this = this(calls.iter().flat_map(|c| c.2.iter().filter_map(|f| f.ptr)));
-   // `write_str(f, "None")` leaves the next argument register as it came in.
+   // `write_str(f, "None")` beside `debug_tuple(f, "Some", ..)`: the same
+   // formatter, or its `buf` loaded out of it when `write_str` is inlined,
+   // which no serializer state ever is.
+   let ours = |recv: Val| {
+      recv != Val::Unknown
+         && formatters.iter().any(|&f| {
+            f == recv
+               || matches!((f, recv), (Val::Arg { arg, .. }, Val::Loaded { arg: from, .. }) if arg == from)
+         })
+   };
    let units = lone
       .into_iter()
-      .filter(|(name, ptr)| crate::scan::is_type(name) && ptr.is_none_or(|p| Some(p.base) != this))
+      .filter(|&(name, recv)| crate::scan::is_type(name) && ours(recv))
       .map(|(name, _)| name)
       .collect::<Vec<_>>();
    let field = |(at, f): (usize, &DebugField)| {
