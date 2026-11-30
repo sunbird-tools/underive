@@ -1,0 +1,29 @@
+# Its own workspace: `Desktop\projeler` has a stray Cargo.toml above this one.
+[workspace]
+
+[package]
+name    = "structscan"
+edition = "2024"
+version = "0.1.0"
+description = "Recovers Rust struct and enum shapes from a stripped binary via serde and Debug codegen"
+
+[dependencies]
+misstep      = { features = [ "panic-hook", "pretty" ], version = "0.4.1" }
+phoenix-hook = { path = "../../secresearch/discord/discordapk/phoenix-unlock/crates/hook" }
+phoenix-sigs = { features = [ "file" ], path = "../../secresearch/discord/discordapk/phoenix-unlock/crates/sigs" }
+serde        = { features = [ "derive" ], version = "1" }
+serde_json   = "1"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+nursery  = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+
+[profile.release]
+codegen-units = 16
+debug         = "line-tables-only"
