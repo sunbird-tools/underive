@@ -62,6 +62,8 @@ enum Shape {
    Slice(usize),
    Ptr(usize),
    Inline(usize),
+   /// A `Vec` of elements of this size that no recovered type describes.
+   ByteVec(usize),
    Bytes,
 }
 
@@ -94,7 +96,7 @@ fn layout(ty: &Type) -> Layout<'_> {
 const fn align(shape: Shape, aligns: &[usize]) -> usize {
    match shape {
       Shape::Prim(_, size) => size,
-      Shape::Vec(_) | Shape::Slice(_) | Shape::Ptr(_) => 8,
+      Shape::Vec(_) | Shape::Slice(_) | Shape::Ptr(_) | Shape::ByteVec(_) => 8,
       Shape::Inline(at) => aligns[at],
       Shape::Bytes => 1,
    }
@@ -145,6 +147,9 @@ pub fn render(types: &[Type], source: &str) -> String {
          Some((at, true)) if size == 16 && off.is_multiple_of(8) => Shape::Slice(at),
          Some((at, false)) if size == 8 && off.is_multiple_of(8) && types[at].size.is_none_or(|n| n > 8) => {
             Shape::Ptr(at)
+         },
+         None if size == 24 && off.is_multiple_of(8) && f.elem_size.is_some() => {
+            Shape::ByteVec(f.elem_size.unwrap_or_default())
          },
          _ => Shape::Bytes,
       }
@@ -240,6 +245,7 @@ pub fn render(types: &[Type], source: &str) -> String {
             Shape::Slice(t) => format!("RawSlice<{}>", target(t)),
             Shape::Ptr(t) => format!("RawPtr<{}>", target(t)),
             Shape::Inline(t) => target(t),
+            Shape::ByteVec(each) => format!("RawVec<[u8; {each:#x}]>"),
             Shape::Bytes => format!("[u8; {size}]"),
          };
          linked += usize::from(matches!(shape, Shape::Vec(_) | Shape::Slice(_) | Shape::Ptr(_) | Shape::Inline(_)));

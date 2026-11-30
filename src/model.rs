@@ -95,6 +95,9 @@ pub struct Field {
    pub type_fn:  Option<String>,
    #[serde(skip_serializing_if = "Option::is_none")]
    pub target:   Option<Target>,
+   /// For a sequence, each element's size, from the loop walking them.
+   #[serde(skip_serializing_if = "Option::is_none")]
+   pub elem_size: Option<usize>,
    pub sources:  BTreeSet<Source>,
 }
 
@@ -293,13 +296,35 @@ pub fn build(ix: &Index<'_>, facts: &[Facts]) -> Vec<Type> {
    let reached = RefCell::new(HashMap::<usize, Option<Reached>>::new());
    // Element sizes by serializer, `None` once two disagree.
    let strides = RefCell::new(HashMap::<usize, Option<usize>>::new());
+   // Named targets first, for every field serializer, so the loops they walk
+   // show which calls open a sequence.
+   let callees_all = ser_structs
+      .iter()
+      .flat_map(|s| s.fields.iter().filter_map(|f| f.callee))
+      .chain(ser_enums.values().flat_map(|e| e.variants.values().flat_map(|v| v.1.iter().filter_map(|f| f.callee))))
+      .collect::<HashSet<usize>>();
+   let resolved = callees_all
+      .iter()
+      .filter_map(|&callee| Some((callee, serde_type(ix, callee, &ser_owner)?)))
+      .collect::<HashMap<usize, Reached>>();
+   let openers = seq_openers(ix, resolved.values());
    let reach = |callee: Option<usize>| -> Option<Reached> {
       let callee = callee?;
       if let Some(known) = reached.borrow().get(&callee) {
          return known.clone();
       }
-      let found = serde_type(ix, callee, &ser_owner);
-      if let Some((func, stride)) = found.as_ref().and_then(|r| Some((r.func, r.stride?))) {
+      let found = resolved.get(&callee).cloned().or_else(|| {
+         unnamed_seq(ix, callee, &openers).map(|stride| {
+            Reached {
+               name:   None,
+               func:   None,
+               seq:    true,
+               stride: Some(stride),
+               walk:   None,
+            }
+         })
+      });
+      if let Some((func, stride)) = found.as_ref().and_then(|r| Some((r.func?, r.stride?))) {
          let mut strides = strides.borrow_mut();
          let seen = strides.entry(func).or_insert(Some(stride));
          if *seen != Some(stride) {
@@ -310,17 +335,25 @@ pub fn build(ix: &Index<'_>, facts: &[Facts]) -> Vec<Type> {
       found
    };
    let ser_type = |r: &Option<Reached>| {
-      r.as_ref().map(|r| if r.seq { format!("[{}]", r.name) } else { r.name.clone() })
-   };
-   let ser_target = |r: &Option<Reached>| {
       r.as_ref().map(|r| {
-         Target {
-            name:     r.name.clone(),
-            function: rva(r.func),
-            seq:      r.seq,
+         match (&r.name, r.seq, r.stride) {
+            (Some(name), true, _) => format!("[{name}]"),
+            (Some(name), false, _) => name.clone(),
+            (None, _, Some(stride)) => format!("[{stride:#x}-byte elements]"),
+            (None, ..) => "[?]".to_owned(),
          }
       })
    };
+   let ser_target = |r: &Option<Reached>| {
+      r.as_ref().and_then(|r| {
+         Some(Target {
+            name:     r.name.clone()?,
+            function: rva(r.func?),
+            seq:      r.seq,
+         })
+      })
+   };
+   let ser_elem = |r: &Option<Reached>| r.as_ref().filter(|r| r.seq).and_then(|r| r.stride);
    let mut types = Vec::new();
    let mut used_dbg = BTreeSet::new();
    for s in &ser_structs {
@@ -367,6 +400,9 @@ pub fn build(ix: &Index<'_>, facts: &[Facts]) -> Vec<Type> {
                if field.target.is_none() {
                   field.target = ser_target(&r);
                }
+               if field.elem_size.is_none() {
+                  field.elem_size = ser_elem(&r);
+               }
             }
             fields.push(field);
          }
@@ -385,6 +421,7 @@ pub fn build(ix: &Index<'_>, facts: &[Facts]) -> Vec<Type> {
             ty:       ser_type(&r),
             type_fn:  f.callee.map(|c| format!("ser:{}", rva(c))),
             target:   ser_target(&r),
+            elem_size: ser_elem(&r),
             sources:  BTreeSet::from([Source::Serialize]),
          });
       }
@@ -487,6 +524,7 @@ pub fn build(ix: &Index<'_>, facts: &[Facts]) -> Vec<Type> {
                            ty:       ser_type(&r),
                            type_fn:  f.callee.map(|c| format!("ser:{}", rva(c))),
                            target:   ser_target(&r),
+                           elem_size: ser_elem(&r),
                            sources:  BTreeSet::from([Source::Serialize]),
                         }
                      })
@@ -562,6 +600,7 @@ fn add_deserialize(types: &mut Vec<Type>, name: String, entries: Vec<String>, fu
                      ty:       None,
                      type_fn:  None,
                      target:   None,
+                     elem_size: None,
                      sources:  from(),
                   }
                })
@@ -609,6 +648,7 @@ fn add_deserialize(types: &mut Vec<Type>, name: String, entries: Vec<String>, fu
             ty:       None,
             type_fn:  None,
             target:   None,
+            elem_size: None,
             sources:  BTreeSet::from([Source::Deserialize]),
          });
       }
@@ -709,6 +749,7 @@ impl Names<'_> {
          }),
          type_fn:  Some(format!("fmt:{:#x}", f.fmt - self.base)),
          target:   self.target(f.fmt, 0),
+         elem_size: None,
          sources:  BTreeSet::from([Source::Debug]),
       }
    }
@@ -1029,13 +1070,17 @@ fn read_debug(leaves: &Leaves<'_>, fact: &Facts) -> Option<DbgType> {
 /// A recovered type's serializer that a field serializer reaches.
 #[derive(Clone)]
 struct Reached {
-   name:   String,
-   func:   usize,
+   /// The type and its serializer, `None` for a sequence of elements no
+   /// recovered serializer writes.
+   name:   Option<String>,
+   func:   Option<usize>,
    /// A loop sits on the way: the field is a sequence of the type.
    seq:    bool,
    /// The loop's one pointer step, when the loop calls the type's serializer
    /// itself: the element size.
    stride: Option<usize>,
+   /// The function holding that loop, and where the loop starts.
+   walk:   Option<(usize, usize)>,
 }
 
 /// The first recovered serializer within four calls of `callee`, breadth
@@ -1052,19 +1097,21 @@ fn serde_type(ix: &Index<'_>, callee: usize, owner: &HashMap<usize, String>) -> 
       if let Some(at) = (start..end).find(|&at| owner.contains_key(&nodes[at].0)) {
          let func = nodes[at].0;
          let mut reached = Reached {
-            name: owner[&func].clone(),
-            func,
+            name: Some(owner[&func].clone()),
+            func: Some(func),
             seq: false,
             stride: None,
+            walk: None,
          };
          // The innermost loop on the path back to `callee`.
          let mut child = at;
          while let Some(&(_, parent, site)) = nodes.get(child).filter(|node| node.1 != usize::MAX) {
             // A loop stepping a pointer by a constant walks elements; others
             // (retries, map probing) say nothing.
-            if let Some(stride) = loop_around(ix, nodes[parent].0, site) {
+            if let Some((head, stride)) = loop_around(ix, nodes[parent].0, site) {
                reached.seq = true;
                reached.stride = (child == at).then_some(stride);
+               reached.walk = Some((nodes[parent].0, head));
                break;
             }
             child = parent;
@@ -1079,7 +1126,7 @@ fn serde_type(ix: &Index<'_>, callee: usize, owner: &HashMap<usize, String>) -> 
          let Some(func) = ix.function(f).filter(|func| func.start == f && func.size() < 0x800) else {
             continue;
          };
-         for (site, next) in func.calls_at().into_iter().take(16) {
+         for (site, next) in callees(ix, &func).into_iter().take(24) {
             if nodes.len() < MOST && seen.insert(next) {
                nodes.push((next, at, site));
             }
@@ -1090,9 +1137,35 @@ fn serde_type(ix: &Index<'_>, callee: usize, owner: &HashMap<usize, String>) -> 
    None
 }
 
-/// The one constant a loop of `func` around `site` adds to a register: the
-/// element size when it walks a slice.
-fn loop_around(ix: &Index<'_>, func: usize, site: usize) -> Option<usize> {
+/// `func`'s calls with their sites, in order, plus code pointers it loads from
+/// a slot, as ELF builds load a GOT entry into a register before a loop that
+/// calls through it: those count as called at the next call through a register.
+fn callees(ix: &Index<'_>, func: &phoenix_sigs::index::Func<'_>) -> Vec<(usize, usize)> {
+   let mut found = func.calls_at();
+   let steps = func.steps();
+   for (at, step) in steps.iter().enumerate() {
+      let Op::Global { target, store: false } = step.op else {
+         continue;
+      };
+      let Some(code) = ix.image.read_usize(target).filter(|&code| ix.image.is_code(code)) else {
+         continue;
+      };
+      let site = steps[at + 1..]
+         .iter()
+         .find(|later| {
+            matches!(later.op, Op::Other)
+               && matches!(later.native, phoenix_sigs::index::Native::X86(iced_x86::Mnemonic::Call))
+         })
+         .map_or(step.at, |later| later.at);
+      found.push((site, code));
+   }
+   found.sort_unstable();
+   found
+}
+
+/// Where a loop of `func` around `site` starts, and the one constant it adds
+/// to a register: the element size when it walks a slice.
+fn loop_around(ix: &Index<'_>, func: usize, site: usize) -> Option<(usize, usize)> {
    let func = ix.function(func)?;
    let steps = func.steps();
    let (head, tail) = steps.iter().find_map(|step| {
@@ -1121,9 +1194,64 @@ fn loop_around(ix: &Index<'_>, func: usize, site: usize) -> Option<usize> {
    strides.sort_unstable();
    strides.dedup();
    match strides.as_slice() {
-      [one] => Some(*one),
+      [one] => Some((head, *one)),
       _ => None,
    }
+}
+
+/// The functions serializers call right before looping over a sequence of a
+/// recovered type (`serialize_seq`): those called ahead of the loop by at
+/// least three such loops.
+fn seq_openers<'a>(ix: &Index<'_>, reached: impl Iterator<Item = &'a Reached>) -> HashSet<usize> {
+   let walks = reached.filter_map(|r| r.walk).collect::<HashSet<(usize, usize)>>();
+   let mut counts = HashMap::<usize, usize>::new();
+   for (func, head) in walks {
+      let Some(func) = ix.function(func).filter(|f| f.start == func) else {
+         continue;
+      };
+      let mut before = callees(ix, &func)
+         .into_iter()
+         .filter(|&(site, _)| site < head)
+         .map(|(_, callee)| callee)
+         .collect::<Vec<usize>>();
+      before.sort_unstable();
+      before.dedup();
+      for callee in before {
+         *counts.entry(callee).or_default() += 1;
+      }
+   }
+   counts.into_iter().filter(|&(_, count)| count >= 3).map(|(callee, _)| callee).collect()
+}
+
+/// For a field serializer reaching no recovered type: a loop within three
+/// calls that opens with a `serialize_seq` and steps a pointer by whole words
+/// still shows a sequence, and its element size.
+fn unnamed_seq(ix: &Index<'_>, callee: usize, openers: &HashSet<usize>) -> Option<usize> {
+   const MOST: usize = 32;
+   let mut nodes = vec![callee];
+   let mut seen = HashSet::from([callee]);
+   let mut at = 0;
+   while at < nodes.len() && nodes.len() < MOST {
+      let f = nodes[at];
+      at += 1;
+      let Some(func) = ix.function(f).filter(|func| func.start == f && func.size() < 0x800) else {
+         continue;
+      };
+      let calls = callees(ix, &func);
+      for &(site, next) in &calls {
+         if let Some((head, stride)) = loop_around(ix, f, site)
+            && stride >= 8
+            && stride.is_multiple_of(8)
+            && calls.iter().any(|&(before, opener)| before < head && openers.contains(&opener))
+         {
+            return Some(stride);
+         }
+         if seen.insert(next) {
+            nodes.push(next);
+         }
+      }
+   }
+   None
 }
 
 fn dedupe<T: Clone + HasFuncs>(items: Vec<T>, key: impl Fn(&T) -> String) -> Vec<T> {
