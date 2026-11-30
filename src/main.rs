@@ -1,5 +1,8 @@
 //! `structscan <binary> [--json out.json] [--type Name]`
 
+mod flow;
+mod scan;
+
 use std::{
    env,
    fs,
@@ -48,5 +51,22 @@ fn main() -> misstep::Result<()> {
       ix.strs().len(),
       started.elapsed()
    );
+   if let Some(at) = flag(&args, "--facts") {
+      let at = usize::from_str_radix(at.trim_start_matches("0x"), 16).context(USAGE)?;
+      let base = image.pdata.map_or(0, |(base, ..)| base);
+      let at = if at < base { base + at } else { at };
+      let func = ix.function(at).context("no function there")?;
+      for event in scan::facts(&ix, &func).map(|facts| facts.events).unwrap_or_default() {
+         println!("{event:?}");
+      }
+      return Ok(());
+   }
+   let facts = scan::all(&ix);
+   eprintln!("{} functions with events, scanned in {:.1?}", facts.len(), started.elapsed());
    Ok(())
+}
+
+fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+   let at = args.iter().position(|arg| arg == name)?;
+   args.get(at + 1).map(String::as_str)
 }

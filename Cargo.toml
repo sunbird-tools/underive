@@ -8,6 +8,7 @@ version = "0.1.0"
 description = "Recovers Rust struct and enum shapes from a stripped binary via serde and Debug codegen"
 
 [dependencies]
+iced-x86     = { default-features = false, features = [ "decoder", "instr_info", "intel", "std" ], version = "1.22" }
 misstep      = { features = [ "panic-hook", "pretty" ], version = "0.4.1" }
 phoenix-hook = { path = "../../secresearch/discord/discordapk/phoenix-unlock/crates/hook" }
 phoenix-sigs = { features = [ "file" ], path = "../../secresearch/discord/discordapk/phoenix-unlock/crates/sigs" }
