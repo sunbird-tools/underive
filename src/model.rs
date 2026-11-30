@@ -7,19 +7,22 @@ use std::collections::{
    HashMap,
 };
 
-use phoenix_sigs::index::{
-   Index,
-   Op,
-};
+use phoenix_sigs::index::Index;
 use serde::Serialize;
 
-use crate::scan::{
+use crate::{
+   leaf::{
+      self,
+      Leaves,
+   },
+   scan::{
    Base,
    DebugField,
    Event,
    Facts,
    Payload,
    Ptr,
+},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -63,6 +66,10 @@ pub struct Field {
    pub max_size: Option<usize>,
    /// A guess: a recovered type's name, or `None`.
    pub ty:       Option<String>,
+   /// The function standing for the field's type: its Debug `fmt`, or the
+   /// serde field serializer. Equal ids mean equal types.
+   #[serde(skip_serializing_if = "Option::is_none")]
+   pub type_fn:  Option<String>,
    pub sources:  BTreeSet<Source>,
 }
 
@@ -146,10 +153,29 @@ pub fn build(ix: &Index<'_>, facts: &[Facts]) -> Vec<Type> {
    let mut dbg = Vec::new();
    // Which serde type each function serializes, for nested field types.
    let mut ser_owner = HashMap::<usize, String>::new();
+   let leaves = Leaves::new(ix);
    for fact in facts {
       read_serde(fact, &mut ser_structs, &mut ser_enums, &mut ser_owner);
-      dbg.extend(read_debug(ix, fact));
+      dbg.extend(read_debug(&leaves, fact));
    }
+   // Sizes of types seen by value, for the fields Debug only saw through `&`.
+   // Identical code folding can share one `fmt` between types of different
+   // sizes, so a `fmt` seen with two sizes gives none.
+   let mut sizes = HashMap::<usize, Option<usize>>::new();
+   for d in &dbg {
+      for f in d.variants.iter().flat_map(|v| &v.1) {
+         if let Some(size) = f.size {
+            let seen = sizes.entry(f.fmt).or_insert(Some(size));
+            if *seen != Some(size) {
+               *seen = None;
+            }
+         }
+      }
+   }
+   let fmt_size = sizes
+      .into_iter()
+      .filter_map(|(fmt, size)| Some((fmt, size?)))
+      .collect::<HashMap<usize, usize>>();
 
    let ser_structs = dedupe(ser_structs, |s| {
       format!(
@@ -214,6 +240,9 @@ pub fn build(ix: &Index<'_>, facts: &[Facts]) -> Vec<Type> {
       }
    }
    let names = Names {
+      base: ix.image.pdata.map_or(0, |(base, ..)| base),
+      leaves: &leaves,
+      fmt_size: &fmt_size,
       dbg: &dbg,
       fmt_owner: &fmt_owner,
       dbg_name: &dbg_name,
@@ -277,6 +306,7 @@ pub fn build(ix: &Index<'_>, facts: &[Facts]) -> Vec<Type> {
             size:     None,
             max_size: None,
             ty:       ser_type(f.callee),
+            type_fn:  f.callee.map(|c| format!("ser:{}", rva(c))),
             sources:  BTreeSet::from([Source::Serialize]),
          });
       }
@@ -373,6 +403,7 @@ pub fn build(ix: &Index<'_>, facts: &[Facts]) -> Vec<Type> {
                            size:     None,
                            max_size: None,
                            ty:       ser_type(f.callee),
+                           type_fn:  f.callee.map(|c| format!("ser:{}", rva(c))),
                            sources:  BTreeSet::from([Source::Serialize]),
                         }
                      })
@@ -390,6 +421,9 @@ pub fn build(ix: &Index<'_>, facts: &[Facts]) -> Vec<Type> {
 }
 
 struct Names<'a> {
+   base:      usize,
+   leaves:    &'a Leaves<'a>,
+   fmt_size:  &'a HashMap<usize, usize>,
    dbg:       &'a [DbgType],
    fmt_owner: &'a HashMap<usize, usize>,
    dbg_name:  &'a dyn Fn(&DbgType) -> String,
@@ -397,31 +431,42 @@ struct Names<'a> {
 
 impl Names<'_> {
    fn field(&self, f: &DbgField, depth: usize) -> Field {
+      let size = f.size.or_else(|| self.fmt_size.get(&f.fmt).copied());
       Field {
          name:     f.name.clone(),
          wire:     None,
          offset:   f.off,
-         size:     f.size,
+         size,
          max_size: None,
-         ty:       self.ty(f.fmt, depth),
+         ty:       self.ty(f.fmt, size, depth),
+         type_fn:  Some(format!("fmt:{:#x}", f.fmt - self.base)),
          sources:  BTreeSet::from([Source::Debug]),
       }
    }
 
-   /// The name of the type whose Debug `fmt` is `fmt`, generic enums with
-   /// their payload's type.
-   fn ty(&self, fmt: usize, depth: usize) -> Option<String> {
-      let d = &self.dbg[*self.fmt_owner.get(&fmt)?];
+   /// The name of the type whose Debug `fmt` is `fmt`: a recovered type,
+   /// generic enums with their payload's type, or a primitive or collection.
+   fn ty(&self, fmt: usize, size: Option<usize>, depth: usize) -> Option<String> {
+      let fmt = self.leaves.canon(fmt);
+      let size = size.or_else(|| self.fmt_size.get(&fmt).copied());
+      let nested = |fmt: usize| {
+         if depth >= 3 {
+            return "_".to_owned();
+         }
+         self.ty(fmt, None, depth + 1).unwrap_or_else(|| "?".to_owned())
+      };
+      let Some(&owner) = self.fmt_owner.get(&fmt) else {
+         let (found, access) = self.leaves.leaf(fmt)?;
+         return Some(leaf::name(found, access, size, &nested));
+      };
+      let d = &self.dbg[owner];
       let name = (self.dbg_name)(d);
       let inner = |variant: &str| {
          let (_, fields) = d.variants.iter().find(|(v, _)| v == variant)?;
          let [only] = fields.as_slice() else {
             return None;
          };
-         if depth >= 3 {
-            return Some("_".to_owned());
-         }
-         Some(self.ty(only.fmt, depth + 1).unwrap_or_else(|| "?".to_owned()))
+         Some(nested(only.fmt))
       };
       Some(match name.as_str() {
          "Option" => format!("Option<{}>", inner("Some").unwrap_or_else(|| "?".to_owned())),
@@ -593,7 +638,7 @@ fn read_serde(
    }
 }
 
-fn read_debug(ix: &Index<'_>, fact: &Facts) -> Option<DbgType> {
+fn read_debug(leaves: &Leaves<'_>, fact: &Facts) -> Option<DbgType> {
    let mut calls = Vec::<(&String, bool, &Vec<DebugField>)>::new();
    // Lone names, with any pointer the call also took.
    let mut lone = Vec::<(&String, Option<Ptr>)>::new();
@@ -624,7 +669,7 @@ fn read_debug(ix: &Index<'_>, fact: &Facts) -> Option<DbgType> {
          name: f.name.clone().unwrap_or_else(|| at.to_string()),
          off:  offset(f.ptr, this),
          size: (!f.ptr.is_some_and(|p| p.indirect)).then_some(f.vtable.size),
-         fmt:  forward(ix, f.vtable.fmt),
+         fmt:  leaves.canon(f.vtable.fmt),
       }
    };
    let distinct = calls.iter().map(|c| c.0).collect::<BTreeSet<_>>();
@@ -652,25 +697,6 @@ fn read_debug(ix: &Index<'_>, fact: &Facts) -> Option<DbgType> {
       variants,
       funcs: vec![fact.func],
    })
-}
-
-/// `<&T as Debug>::fmt` loads the pointer and jumps to `T`'s: that target, or
-/// `fmt` itself.
-fn forward(ix: &Index<'_>, fmt: usize) -> usize {
-   let Some(func) = ix.function(fmt).filter(|f| f.start == fmt && f.size() <= 32) else {
-      return fmt;
-   };
-   let head = func.head(4);
-   let loads = head.iter().any(|s| matches!(s.op, Op::Load { offset: 0, size: 8, .. }));
-   head
-      .iter()
-      .find_map(|s| {
-         match s.op {
-            Op::Jump(target) if loads && !(func.start..func.end).contains(&target) => Some(target),
-            _ => None,
-         }
-      })
-      .unwrap_or(fmt)
 }
 
 /// The serde type a field serializer reaches within two calls.

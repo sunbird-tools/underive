@@ -1,6 +1,7 @@
 //! `structscan <binary> [--json out.json] [--type Name]`
 
 mod flow;
+mod leaf;
 mod model;
 mod scan;
 
