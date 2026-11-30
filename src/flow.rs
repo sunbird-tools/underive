@@ -36,9 +36,26 @@ pub enum Val {
    Stack(isize),
    /// What argument `arg` held at entry, plus `off`.
    Arg { arg: u8, off: isize },
-   /// The word at argument `arg` plus `at`, plus `off`: `self` when a function
-   /// takes `&&T`, as `<&T as Debug>::fmt` with `T`'s inlined does.
-   Loaded { arg: u8, at: isize, off: isize },
+   /// The word at `path` from argument `arg`, plus `off`: `self` when a
+   /// function takes `&&T`, as `<&T as Debug>::fmt` with `T`'s inlined does.
+   Loaded { arg: u8, path: Path, off: isize },
+}
+
+/// Up to three loads: the offset of each, from the argument or the previous
+/// load's result.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Path {
+   pub at:  [i32; 3],
+   pub len: u8,
+}
+
+impl Path {
+   fn then(self, at: isize) -> Option<Self> {
+      let mut next = self;
+      *next.at.get_mut(usize::from(self.len))? = i32::try_from(at).ok()?;
+      next.len += 1;
+      Some(next)
+   }
 }
 
 impl Val {
@@ -47,7 +64,7 @@ impl Val {
          Self::Stack(at) => Self::Stack(at + by),
          Self::Addr(at) => Self::Addr(at.wrapping_add_signed(by)),
          Self::Arg { arg, off } => Self::Arg { arg, off: off + by },
-         Self::Loaded { arg, at, off } => Self::Loaded { arg, at, off: off + by },
+         Self::Loaded { arg, path, off } => Self::Loaded { arg, path, off: off + by },
          Self::Unknown | Self::Imm(_) => Self::Unknown,
       }
    }
@@ -180,11 +197,14 @@ pub fn walk(isa: Isa, func: &Func<'_>, mut visit: impl FnMut(&Call, &dyn Fn(isiz
             regs[usize::from(reg)] = match (slot_of(base, offset), of(base)) {
                (Some(at), _) if size == 8 => slots.get(&at).map_or(Val::Unknown, |&(val, _)| val),
                (None, Val::Arg { arg, off }) if size == 8 => {
-                  Val::Loaded {
-                     arg,
-                     at: off + offset,
-                     off: 0,
-                  }
+                  Path::default().then(off + offset).map_or(Val::Unknown, |path| {
+                     Val::Loaded { arg, path, off: 0 }
+                  })
+               },
+               (None, Val::Loaded { arg, path, off }) if size == 8 => {
+                  path.then(off + offset).map_or(Val::Unknown, |path| {
+                     Val::Loaded { arg, path, off: 0 }
+                  })
                },
                _ => Val::Unknown,
             };

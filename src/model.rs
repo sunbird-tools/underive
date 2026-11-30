@@ -157,6 +157,15 @@ pub fn build(ix: &Index<'_>, facts: &[Facts]) -> Vec<Type> {
    // Which serde type each function serializes, for nested field types.
    let mut ser_owner = HashMap::<usize, String>::new();
    let leaves = Leaves::new(ix);
+   // Each deserialize table by type name, with the functions passing it.
+   let mut de = BTreeMap::<(String, Vec<String>), Vec<usize>>::new();
+   for fact in facts {
+      for event in &fact.events {
+         if let Event::DeTable { name, entries } = event {
+            de.entry((name.clone(), entries.clone())).or_default().push(fact.func);
+         }
+      }
+   }
    for fact in facts {
       read_serde(fact, &mut ser_structs, &mut ser_enums, &mut ser_owner);
       dbg.extend(read_debug(&leaves, fact));
@@ -419,8 +428,103 @@ pub fn build(ix: &Index<'_>, facts: &[Facts]) -> Vec<Type> {
          functions: e.funcs.iter().copied().map(rva).collect(),
       });
    }
+   for ((name, entries), funcs) in de {
+      add_deserialize(&mut types, name, entries, funcs.into_iter().map(rva).collect());
+   }
    types.sort_by(|a, b| a.name.cmp(&b.name).then(b.fields.len().cmp(&a.fields.len())));
    types
+}
+
+/// Marks the fields or variants a deserialize table names on the same-named
+/// type sharing the most of them, adding the ones it lacks without offsets,
+/// or adds a type of its own. Variants are told from fields by their case.
+fn add_deserialize(types: &mut Vec<Type>, name: String, entries: Vec<String>, funcs: Vec<String>) {
+   let shared = |ty: &Type| {
+      entries
+         .iter()
+         .filter(|e| {
+            ty.fields.iter().any(|f| f.name == **e || f.wire.as_ref() == Some(e))
+               || ty.variants.iter().any(|v| v.name == **e)
+         })
+         .count()
+   };
+   let best = types
+      .iter()
+      .enumerate()
+      .filter(|(_, ty)| ty.name == name)
+      .map(|(at, ty)| (at, shared(ty)))
+      .max_by_key(|&(_, count)| count)
+      .filter(|&(_, count)| count * 2 >= entries.len());
+   let Some((at, _)) = best else {
+      let variants = entries.iter().all(|e| crate::scan::is_type(e));
+      let from = || BTreeSet::from([Source::Deserialize]);
+      types.push(Type {
+         name,
+         kind: if variants { Kind::Enum } else { Kind::Struct },
+         sources: from(),
+         fields: if variants {
+            Vec::new()
+         } else {
+            entries
+               .iter()
+               .map(|e| {
+                  Field {
+                     name:     e.clone(),
+                     wire:     None,
+                     offset:   None,
+                     size:     None,
+                     max_size: None,
+                     ty:       None,
+                     type_fn:  None,
+                     sources:  from(),
+                  }
+               })
+               .collect()
+         },
+         variants: if variants {
+            entries
+               .iter()
+               .enumerate()
+               .map(|(index, e)| {
+                  Variant {
+                     name:    e.clone(),
+                     index:   Some(index as u64),
+                     fields:  Vec::new(),
+                     sources: from(),
+                  }
+               })
+               .collect()
+         } else {
+            Vec::new()
+         },
+         gaps: Vec::new(),
+         functions: funcs,
+      });
+      return;
+   };
+   let ty = &mut types[at];
+   ty.sources.insert(Source::Deserialize);
+   ty.functions.extend(funcs);
+   for entry in entries {
+      if let Some(field) =
+         ty.fields.iter_mut().find(|f| f.name == entry || f.wire.as_ref() == Some(&entry))
+      {
+         field.sources.insert(Source::Deserialize);
+      } else if let Some(variant) = ty.variants.iter_mut().find(|v| v.name == entry) {
+         variant.sources.insert(Source::Deserialize);
+      } else if ty.kind == Kind::Struct {
+         ty.fields.push(Field {
+            name:     entry,
+            wire:     None,
+            offset:   None,
+            size:     None,
+            max_size: None,
+            ty:       None,
+            type_fn:  None,
+            sources:  BTreeSet::from([Source::Deserialize]),
+         });
+      }
+   }
 }
 
 struct Names<'a> {
@@ -441,7 +545,10 @@ impl Names<'_> {
          offset:   f.off,
          size,
          max_size: None,
-         ty:       self.ty(f.fmt, size, depth, f.by_ref),
+         // `fmt` describes `&T` here.
+         ty:       self.ty(f.fmt, size, depth, f.by_ref).map(|ty| {
+            if f.by_ref { ty.strip_prefix('&').map_or(ty.clone(), str::to_owned) } else { ty }
+         }),
          type_fn:  Some(format!("fmt:{:#x}", f.fmt - self.base)),
          sources:  BTreeSet::from([Source::Debug]),
       }

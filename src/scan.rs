@@ -36,8 +36,8 @@ pub struct Ptr {
 pub enum Base {
    /// An argument.
    Arg(u8),
-   /// The word at an argument plus an offset.
-   Loaded(u8, isize),
+   /// A word loaded through an argument.
+   Loaded(u8, flow::Path),
 }
 
 /// A Debug vtable's `size` and `fmt`.
@@ -82,6 +82,9 @@ pub enum Event {
       tuple:  bool,
       fields: Vec<DebugField>,
    },
+   /// `deserialize_struct(de, "Name", &FIELDS)` or `deserialize_enum(de,
+   /// "Name", &VARIANTS)`: a name, then a static `[&str]`.
+   DeTable { name: String, entries: Vec<String> },
    /// A call taking one name-like string and nothing else: `write_str(f,
    /// "Name")`, a unit variant beside [`Event::Debug`]s, or
    /// `serialize_key(state, "key")` before a [`Event::SerValue`].
@@ -148,6 +151,15 @@ pub fn facts(ix: &Index<'_>, func: &Func<'_>) -> Option<Facts> {
 
 fn event(ix: &Index<'_>, call: &Call, slot: &dyn Fn(isize) -> Val) -> Option<Event> {
    let args = &call.args;
+   // `debug_struct_fields_finish` opens like a deserialize table.
+   if let Some(name) = text(ix, args[1], args[2])
+      && let Some(event) = debug(ix, &name, args, slot)
+   {
+      return Some(event);
+   }
+   if let Some(event) = (0..4).find_map(|at| de_table(ix, &args[at..at + 4])) {
+      return Some(event);
+   }
    let Some(name) = text(ix, args[1], args[2]) else {
       return args[1..4].iter().find_map(|&arg| pointer(arg, slot)).map(|ptr| {
          Event::SerValue {
@@ -156,9 +168,6 @@ fn event(ix: &Index<'_>, call: &Call, slot: &dyn Fn(isize) -> Val) -> Option<Eve
          }
       });
    };
-   if let Some(event) = debug(ix, &name, args, slot) {
-      return Some(event);
-   }
    let ptr = |val: Val| pointer(val, slot);
    // A variant: the enum's name, the index, then the variant's name.
    if let (Val::Imm(index), Some(variant)) = (args[3], text(ix, args[4], args[5]))
@@ -198,6 +207,29 @@ fn event(ix: &Index<'_>, call: &Call, slot: &dyn Fn(isize) -> Val) -> Option<Eve
       ptr:    field,
       callee: call.target,
    })
+}
+
+/// `("Name", len, &TABLE, n)` with `TABLE` holding `n` names.
+fn de_table(ix: &Index<'_>, args: &[Val]) -> Option<Event> {
+   let (Val::Addr(table), Val::Imm(count)) = (args[2], args[3]) else {
+      return None;
+   };
+   if !(1..=512).contains(&count) {
+      return None;
+   }
+   let name = text(ix, args[0], args[1]).filter(|name| is_type(name))?;
+   let width = ix.image.pointer_width;
+   let entries = (0..count as usize)
+      .map(|index| {
+         let at = table + index * 2 * width;
+         text(
+            ix,
+            Val::Addr(ix.image.read_usize(at)?),
+            Val::Imm(ix.image.read_usize(at + width)? as u64),
+         )
+      })
+      .collect::<Option<Vec<String>>>()?;
+   Some(Event::DeTable { name, entries })
 }
 
 fn debug(
@@ -303,7 +335,7 @@ fn pointer(val: Val, slot: &dyn Fn(isize) -> Val) -> Option<Ptr> {
    let direct = |val: Val| {
       match val {
          Val::Arg { arg, off } => Some((Base::Arg(arg), off)),
-         Val::Loaded { arg, at, off } => Some((Base::Loaded(arg, at), off)),
+         Val::Loaded { arg, path, off } => Some((Base::Loaded(arg, path), off)),
          _ => None,
       }
    };
