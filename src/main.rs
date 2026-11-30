@@ -1,6 +1,7 @@
 //! `structscan <binary> [--json out.json] [--type Name]`
 
 mod flow;
+mod model;
 mod scan;
 
 use std::{
@@ -63,10 +64,67 @@ fn main() -> misstep::Result<()> {
    }
    let facts = scan::all(&ix);
    eprintln!("{} functions with events, scanned in {:.1?}", facts.len(), started.elapsed());
+   let mut types = model::build(&ix, &facts);
+   eprintln!("{} types, built in {:.1?}", types.len(), started.elapsed());
+   if let Some(name) = flag(&args, "--type") {
+      types.retain(|ty| ty.name == name);
+   }
+   if let Some(out) = flag(&args, "--json") {
+      fs::write(out, serde_json::to_vec_pretty(&types)?).with_context(|| format!("writing {out}"))?;
+   } else {
+      for ty in &types {
+         print(ty);
+      }
+   }
    Ok(())
 }
 
 fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
    let at = args.iter().position(|arg| arg == name)?;
    args.get(at + 1).map(String::as_str)
+}
+
+fn sources(set: &std::collections::BTreeSet<model::Source>) -> String {
+   set.iter().map(|s| format!("{s:?}").to_lowercase()).collect::<Vec<_>>().join(",")
+}
+
+fn print(ty: &model::Type) {
+   let kind = match ty.kind {
+      model::Kind::Struct => "struct",
+      model::Kind::Enum => "enum",
+   };
+   println!(
+      "{kind} {}  [{}]  fns {}",
+      ty.name,
+      sources(&ty.sources),
+      ty.functions.join(" ")
+   );
+   let row = |indent: &str, f: &model::Field| {
+      let at = f.offset.map_or_else(|| "?".to_owned(), |o| format!("+{o:#x}"));
+      let size = match (f.size, f.max_size) {
+         (Some(size), _) => format!("{size}"),
+         (None, Some(most)) => format!("<={most}"),
+         (None, None) => "?".to_owned(),
+      };
+      let wire = f.wire.as_ref().map_or_else(String::new, |w| format!(" (wire \"{w}\")"));
+      println!(
+         "{indent}{at:>8}  {:<28} {:<40} {size:>6}  {}",
+         format!("{}{wire}", f.name),
+         f.ty.as_deref().unwrap_or("?"),
+         sources(&f.sources)
+      );
+   };
+   for f in &ty.fields {
+      row("  ", f);
+   }
+   for v in &ty.variants {
+      let index = v.index.map_or_else(String::new, |i| format!(" = {i}"));
+      println!("    {}{index}  [{}]", v.name, sources(&v.sources));
+      for f in &v.fields {
+         row("      ", f);
+      }
+   }
+   for gap in &ty.gaps {
+      println!("  unknown bytes +{:#x}..+{:#x} ({})", gap.start, gap.end, gap.end - gap.start);
+   }
 }

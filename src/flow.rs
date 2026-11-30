@@ -36,6 +36,9 @@ pub enum Val {
    Stack(isize),
    /// What argument `arg` held at entry, plus `off`.
    Arg { arg: u8, off: isize },
+   /// The word at argument `arg` plus `at`, plus `off`: `self` when a function
+   /// takes `&&T`, as `<&T as Debug>::fmt` with `T`'s inlined does.
+   Loaded { arg: u8, at: isize, off: isize },
 }
 
 impl Val {
@@ -44,6 +47,7 @@ impl Val {
          Self::Stack(at) => Self::Stack(at + by),
          Self::Addr(at) => Self::Addr(at.wrapping_add_signed(by)),
          Self::Arg { arg, off } => Self::Arg { arg, off: off + by },
+         Self::Loaded { arg, at, off } => Self::Loaded { arg, at, off: off + by },
          Self::Unknown | Self::Imm(_) => Self::Unknown,
       }
    }
@@ -173,8 +177,15 @@ pub fn walk(isa: Isa, func: &Func<'_>, mut visit: impl FnMut(&Call, &dyn Fn(isiz
             offset,
             size,
          } => {
-            regs[usize::from(reg)] = match slot_of(base, offset) {
-               Some(at) if size == 8 => slots.get(&at).map_or(Val::Unknown, |&(val, _)| val),
+            regs[usize::from(reg)] = match (slot_of(base, offset), of(base)) {
+               (Some(at), _) if size == 8 => slots.get(&at).map_or(Val::Unknown, |&(val, _)| val),
+               (None, Val::Arg { arg, off }) if size == 8 => {
+                  Val::Loaded {
+                     arg,
+                     at: off + offset,
+                     off: 0,
+                  }
+               },
                _ => Val::Unknown,
             };
          },

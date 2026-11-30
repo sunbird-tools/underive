@@ -22,13 +22,22 @@ use crate::flow::{
    Val,
 };
 
-/// A pointer into the value a function works on: entry argument `arg` plus
-/// `off`, passed directly or through a stack slot holding it (`&&self.last`).
+/// A pointer into the value a function works on: `base` plus `off`, passed
+/// directly or through a stack slot holding it (`&&self.last`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ptr {
-   pub arg:      u8,
+   pub base:     Base,
    pub off:      isize,
    pub indirect: bool,
+}
+
+/// Where a function's `self` comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Base {
+   /// An argument.
+   Arg(u8),
+   /// The word at an argument plus an offset.
+   Loaded(u8, isize),
 }
 
 /// A Debug vtable's `size` and `fmt`.
@@ -73,8 +82,10 @@ pub enum Event {
       tuple:  bool,
       fields: Vec<DebugField>,
    },
-   /// `write_str(f, "Name")`, a unit variant when beside [`Event::Debug`]s.
-   Unit { name: String },
+   /// A call taking one name-like string and nothing else: `write_str(f,
+   /// "Name")`, a unit variant beside [`Event::Debug`]s, or
+   /// `serialize_key(state, "key")` before a [`Event::SerValue`].
+   Str { name: String },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -125,7 +136,7 @@ pub fn facts(ix: &Index<'_>, func: &Func<'_>) -> Option<Facts> {
    flow::walk(ix.isa, func, |call, slot| {
       events.extend(event(ix, call, slot));
    });
-   events.iter().any(|event| !matches!(event, Event::Unit { .. } | Event::SerValue { .. })).then(
+   events.iter().any(|event| !matches!(event, Event::Str { .. } | Event::SerValue { .. })).then(
       || {
          Facts {
             func: func.start,
@@ -180,7 +191,7 @@ fn event(ix: &Index<'_>, call: &Call, slot: &dyn Fn(isize) -> Val) -> Option<Eve
    // `write_str(f, "Name")` takes nothing past the string.
    if field.is_none() && args[3] == Val::Unknown && call.args[4..].iter().all(|arg| *arg == Val::Unknown)
    {
-      return Some(Event::Unit { name });
+      return Some(Event::Str { name });
    }
    Some(Event::SerField {
       key:    name,
@@ -289,28 +300,30 @@ fn pair(values: Val, index: usize, slot: &dyn Fn(isize) -> Val) -> Option<(Val, 
 }
 
 fn pointer(val: Val, slot: &dyn Fn(isize) -> Val) -> Option<Ptr> {
-   match val {
-      Val::Arg { arg, off } => {
-         Some(Ptr {
-            arg,
-            off,
-            indirect: false,
-         })
-      },
-      Val::Stack(at) => {
-         match slot(at) {
-            Val::Arg { arg, off } => {
-               Some(Ptr {
-                  arg,
-                  off,
-                  indirect: true,
-               })
-            },
-            _ => None,
-         }
-      },
-      _ => None,
+   let direct = |val: Val| {
+      match val {
+         Val::Arg { arg, off } => Some((Base::Arg(arg), off)),
+         Val::Loaded { arg, at, off } => Some((Base::Loaded(arg, at), off)),
+         _ => None,
+      }
+   };
+   if let Some((base, off)) = direct(val) {
+      return Some(Ptr {
+         base,
+         off,
+         indirect: false,
+      });
    }
+   let Val::Stack(at) = val else {
+      return None;
+   };
+   direct(slot(at)).map(|(base, off)| {
+      Ptr {
+         base,
+         off,
+         indirect: true,
+      }
+   })
 }
 
 /// A Debug vtable: drop glue or null, a size, a power-of-two alignment, then
